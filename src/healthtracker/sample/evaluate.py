@@ -14,6 +14,8 @@ same end date) and a full backfill, then the methods are read back against what 
     block also moves HRV)
   * G4: unusual days and how many the record explains
   * H3: the medication analysis (nothing planted: should find nothing)
+  * I6/I7/I8 (devices): late phone use costing sleep score, a work chat's notifications raising
+    stress, a noisy harmless channel; screen storage a day
   * runtime: the backfill, then a nightly and a weekly run on the last day, against the
     2- and 10-minute budgets
 
@@ -41,12 +43,14 @@ PLANTED = [  # label, exposure, outcome, lag, kind, planted sign
     ("late meal -> sleep score", "last_meal_hour >= 21", "sleep_score", 1, "binary", -1),
     ("game -> HRV next morning", "had_game", "hrv", 1, "binary", -1),
     ("short night -> energy", "sleep_total_min < 390", "energy", 0, "binary", -1),
+    ("phone after bedtime -> sleep score (I6)", "scr_after_bedtime_min", "sleep_score", 0, "dose", -1),
 ]
 NOT_PLANTED = [
     ("fiber 30 g+ -> sleep score", "fiber_g >= 30", "sleep_score", 1, "binary"),
     ("low protein -> soreness", "protein_g_per_kg < 1.4", "soreness", 1, "binary"),
     ("low carbs -> energy", "carbs_g < 200", "energy", 1, "binary"),
     ("under 2000 kcal -> energy", "kcal < 2000", "energy", 1, "binary"),
+    ("late gaming -> sleep score (I6)", "scr_gaming_after_22_min", "sleep_score", 1, "dose"),
 ]
 DEMO_HOME = ("41.88", "-87.63")
 
@@ -63,6 +67,7 @@ class Result:
     anomalies: dict = field(default_factory=dict)
     medication: dict = field(default_factory=dict)
     readiness: dict | None = None
+    screen: dict = field(default_factory=dict)
     runtime: dict = field(default_factory=dict)
 
 
@@ -152,6 +157,7 @@ def collect(conn, out: Result) -> None:
     med = fetch_one(conn, """SELECT count(*) AS n, max(p_meaningful) AS max_p FROM analytics.medication_effect
                              WHERE computed_on = (SELECT max(computed_on) FROM analytics.medication_effect)""")
     out.medication = dict(med or {})
+    out.screen = screen_results(conn)
     rm = fetch_one(conn, "SELECT * FROM analytics.readiness_model ORDER BY computed_on DESC LIMIT 1")
     if rm:
         top = sorted(rm["weights"].items(), key=lambda kv: -kv[1]["beta"])[:2]
@@ -159,6 +165,32 @@ def collect(conn, out: Result) -> None:
         out.readiness = {"sessions": rm["n_sessions"], "adopted": rm["adopted"], "gate": rm["gate"]["open"],
                          "backtest_n": bt["n"], "mae_v1": bt["mae_v1"], "mae_v2": bt["mae_v2"],
                          "p_better": bt["p_better"], "top": [(c, w["relative"]) for c, w in top]}
+
+
+def screen_results(conn) -> dict:
+    """I10: the screen plants. I7 should find the work chat's mentions (planted +4 stress for 10 of
+    the 15 minutes, so about +2.7) and nothing else; I8 should suggest that channel, then the noisy
+    shopping channel; storage should stay near 0.4 MB a day."""
+    from healthtracker.sample.devices import NOISY_APP, NOISY_CHANNEL, PLANT_APP, PLANT_CHANNEL
+
+    eff = fetch_all(conn, """SELECT package, channel_id, status, estimate, n_events FROM analytics.notification_stress_effect
+                             WHERE kind = 'notification' AND computed_on = (SELECT max(computed_on)
+                                                                            FROM analytics.notification_stress_effect)""")
+    plant = next((e for e in eff if e["package"] == PLANT_APP and e["channel_id"] == PLANT_CHANNEL), None)
+    false = [e for e in eff if e["status"] == "effect" and not (e["package"] == PLANT_APP and e["channel_id"] == PLANT_CHANNEL)]
+    adv = [r["id"] for r in fetch_all(conn, """SELECT id FROM analytics.screen_advice
+                                               WHERE computed_on = (SELECT max(computed_on) FROM analytics.screen_advice)
+                                               ORDER BY rank""")]
+    size = fetch_one(conn, """SELECT sum(pg_total_relation_size(c.oid)) AS bytes FROM pg_class c
+                              JOIN pg_namespace n ON n.oid = c.relnamespace
+                              WHERE obj_description(c.oid, 'pg_class') = 'screen' AND c.relkind = 'r'""")
+    days = fetch_one(conn, "SELECT count(DISTINCT date) AS n FROM analytics.screen_daily WHERE device_id = 0")
+    rt = fetch_one(conn, """SELECT round(avg(extract(epoch FROM finished_at - started_at))::numeric, 2) AS s
+                            FROM analytics.pipeline_run WHERE job = 'nightly' AND step = 'screen_features'""")
+    return {"plant": dict(plant) if plant else None, "false": len(false), "advice": adv,
+            "noisy_suggested": f"mute:{NOISY_APP}|{NOISY_CHANNEL}" in adv,
+            "mb_per_day": round(float(size["bytes"] or 0) / 1e6 / max(1, days["n"]), 2),
+            "nightly_screen_s": float(rt["s"]) if rt and rt["s"] is not None else None}
 
 
 def _effect(r: dict | None, sign: int | None) -> dict:
@@ -220,6 +252,15 @@ def render(results: list[Result]) -> str:
     row("G1 v2 vs v1 (MAE, P better)", _readiness_cell)
     row("H3 medication (max P)", lambda r: "none" if not r.medication.get("n") else
         f"{r.medication['n']} estimates, max P {float(r.medication['max_p'] or 0):.2f}")
+    row("I7 work-chat mentions (planted, ~+2.7)", lambda r: "–" if not r.screen.get("plant") else
+        f"{r.screen['plant']['status']} {float(r.screen['plant']['estimate'] or 0):+.1f} ({r.screen['plant']['n_events']} events)")
+    row("I7 other channels called effects (none planted)", lambda r: str(r.screen.get("false", "–")))
+    row("I8 suggestions, in order", lambda r: ", ".join(a.split(":")[0] + " " + a.split(":")[1].split("|")[0].rsplit(".", 1)[-1]
+                                                       + (f" ({a.split('|')[1]})" if a.split("|")[1] else "")
+                                                       for a in r.screen.get("advice", [])) or "none")
+    row("screen storage, MB a day (budget ~0.4)", lambda r: f"{r.screen.get('mb_per_day', 0):.2f}")
+    row("runtime: nightly screen features", lambda r: "–" if r.screen.get("nightly_screen_s") is None else
+        f"{r.screen['nightly_screen_s']:.1f} s")
     row("runtime: backfill / nightly / weekly", lambda r: f"{r.runtime.get('backfill_s')} s / "
         f"{r.runtime.get('nightly_s', '–')} s / {r.runtime.get('weekly_s', '–')} s")
     lines += ["", "Budgets: nightly about 2 minutes, weekly about 10 (brief section 13)."]
