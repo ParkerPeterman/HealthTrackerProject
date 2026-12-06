@@ -9,6 +9,7 @@ Each week, every pair that runs side by side is compared over the seven days, an
   readiness      old: a recovery flag or low HRV z                  | new: G1 score under 35 (or 50+ despite a flag)
   effects        old: the OLS+HAC test calls a hypothesis supported | new: B1's P(|effect| > SWC) at least 0.8
   briefing       K2: briefing sections the LLM phrased vs those that fell back to the template
+  screen_effects I7: notification/app-open stress findings the event study would show
   promotion      old: followed vs not, raw                          | new: G5's within-state comparison (sign or
                                                                        conclusion differs)
 
@@ -141,9 +142,20 @@ def briefing(conn, start: date, end: date) -> dict:
     return {"n_compared": len(rows), "disagree": diff}
 
 
-COMPARISONS = {"briefing": briefing, "hrv_status": hrv_status, "illness": illness, "daily_adjust": daily_adjust, "readiness": readiness,
+def screen_effects(conn, start: date, end: date) -> dict:
+    """I7: app/channel findings the event study would show (and which would reach I8 advice)."""
+    rows = fetch_all(conn, """SELECT package, channel_id, kind, status, estimate, text FROM analytics.notification_stress_effect
+                              WHERE computed_on = (SELECT max(computed_on) FROM analytics.notification_stress_effect
+                                                   WHERE computed_on <= %s)""", (end,))
+    found = [{"kind": r["kind"], "package": r["package"], "channel": r["channel_id"], "estimate": r["estimate"],
+              "text": r["text"]} for r in rows if r["status"] == "effect"]
+    return {"n_compared": len(rows), "disagree": found}
+
+
+COMPARISONS = {"briefing": briefing, "screen_effects": screen_effects, "hrv_status": hrv_status, "illness": illness, "daily_adjust": daily_adjust, "readiness": readiness,
                "readiness_v2": readiness_v2, "effects": effects, "promotion": promotion}
 WORDS = {"briefing": "briefing sections that fell back to the template (the guard or the LLM failed)",
+         "screen_effects": "apps or channels where stress moved after notifications or opens (hidden until switched on)",
          "hrv_status": "days the HRV band and the old z-score disagreed",
          "illness": "days only one of the illness checks fired",
          "daily_adjust": "planned hard days the daily adjustment would have changed",

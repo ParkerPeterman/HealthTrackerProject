@@ -292,7 +292,8 @@ function AppsView() {
 function NotificationsView() {
   const run = useRun();
   const qc = useQueryClient();
-  const { data } = useQuery({ queryKey: ["screens-notes"], queryFn: () => api.get<{ days: number; channels: Channel[] }>("/screens/notifications") });
+  const { data } = useQuery({ queryKey: ["screens-notes"],
+                              queryFn: () => api.get<{ days: number; channels: Channel[]; effects_live: boolean }>("/screens/notifications") });
   const { data: cands } = useQuery({ queryKey: ["screens-candidates"],
                                      queryFn: () => api.get<{ candidates: Candidate[] }>("/screens/advice") });
   if (!data) return <div className="empty">Loading…</div>;
@@ -312,10 +313,7 @@ function NotificationsView() {
                 <div className="meta">
                   {c.per_day} a day · tapped {c.tap_rate != null ? `${Math.round(c.tap_rate * 100)}%` : "–"} · woke the screen {c.wakes_per_day} a day
                 </div>
-                <div className="meta">
-                  {!c.effect ? "Stress after these: too early to tell"
-                    : c.effect.text ?? (c.effect.status === "too_early" ? `Stress after these: too early (${c.effect.n_events} events)` : "")}
-                </div>
+                {data.effects_live && <div className="meta">{c.effect?.text ?? "Stress after these: too early to tell"}</div>}
                 {cand && !cand.experiment_id && (
                   <button className="btn" style={{ alignSelf: "flex-start" }} onClick={() => run(async () => {
                     await api.post(`/screens/advice/${encodeURIComponent(cand.id)}/start`, {});

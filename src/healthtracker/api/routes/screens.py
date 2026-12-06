@@ -191,11 +191,14 @@ def notifications(days: int = 28, end: date | None = None, conn: psycopg.Connect
                               GROUP BY package, channel_id""", (datetime.combine(s, datetime.min.time(), UTC),
                                                                  datetime.combine(e + timedelta(days=1), datetime.min.time(), UTC)))
     mapping, lab = load_map(conn), labels(conn)
+    from healthtracker.components import component_status, is_live
+
+    live = is_live(component_status(conn), "COMP_SCREEN_EFFECTS")
     effects = {}
-    if fetch_one(conn, "SELECT to_regclass('analytics.notification_stress_effect') IS NOT NULL AS ok")["ok"]:
-        effects = {(r["package"], r["channel_id"]): r for r in fetch_all(conn, """
+    if live:  # I7 findings are shown only once the switch is on
+        effects = {(r["package"], r["channel_id"] or None): r for r in fetch_all(conn, """
             SELECT DISTINCT ON (package, channel_id) * FROM analytics.notification_stress_effect
-            ORDER BY package, channel_id, computed_on DESC""")}
+            WHERE kind = 'notification' ORDER BY package, channel_id, computed_on DESC""")}
     merged: dict[tuple, dict] = {}
     for r in rows:
         cat = resolve(mapping, r["package"])
@@ -212,7 +215,7 @@ def notifications(days: int = 28, end: date | None = None, conn: psycopg.Connect
                     "effect": None if not eff else {k: eff.get(k) for k in (
                         "status", "estimate", "lo80", "hi80", "n_events", "confidence", "text")}})
     out.sort(key=lambda r: -r["n"])
-    return to_jsonable({"days": days, "channels": out})
+    return to_jsonable({"days": days, "channels": out, "effects_live": live})
 
 
 @router.get("/sleep")

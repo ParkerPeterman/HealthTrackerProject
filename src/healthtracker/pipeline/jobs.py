@@ -199,6 +199,22 @@ def _screen_step(start: date, end: date) -> int:
         return build_screen_features(conn, start, end)
 
 
+def _notification_stress(conn, d: date) -> int:
+    """I7: the notification and app-open event study (shadow until COMP_SCREEN_EFFECTS)."""
+    from healthtracker.stats.notification_stress import analyse
+
+    return analyse(conn, d)
+
+
+def _screen_advice(conn, d: date) -> int:
+    """I8: rank notification suggestions from I7/I6 evidence (shadow until COMP_SCREEN_ADVICE)."""
+    try:
+        from healthtracker.screen.advice import build_candidates
+    except ImportError:
+        return 0
+    return build_candidates(conn, d)
+
+
 def _rules_and_recommendation(d: date) -> tuple[int, int]:
     with connect() as conn:
         ctx, results = run_rules(conn, d)
@@ -275,6 +291,8 @@ def weekly(d: date | None = None) -> JobReport:
     run_step("weekly", "sleep_drivers", step(run_sleep_drivers), report)  # E3 (shadow)
     run_step("weekly", "screen", step(run_screen), report)  # B6 (exploratory, shadow)
     run_step("weekly", "tweak_screen", step(_tweak_screen), report)  # F2/B6: groin tweaks, exploratory
+    run_step("weekly", "notification_stress", step(_notification_stress), report)  # I7 (shadow)
+    run_step("weekly", "screen_advice", step(_screen_advice), report)  # I8 (shadow)
     run_step("weekly", "insights", step(run_insights), report)
     run_step("weekly", "insight_ranking", step(run_ranking), report)  # C1-C4 (shadow)
     run_step("weekly", "fitness_fatigue", step(_fitness_fatigue), report)  # D2 (shadow)
@@ -357,6 +375,12 @@ def backfill(start: date, end: date, llm_days: int = 0, weekly_every: int = 7) -
                     if d + timedelta(days=7) > end:  # exploratory: only the latest week matters
                         run_screen(conn, d)
                         _tweak_screen(conn, d)
+                        try:  # I7/I8 (shadow): a failure never stops the backfill
+                            with conn.transaction():
+                                _notification_stress(conn, d)
+                                _screen_advice(conn, d)
+                        except Exception:  # noqa: BLE001
+                            log.exception("screen effects failed for %s; backfill continues", d)
                     run_insights(conn, d)
                     run_ranking(conn, d)
                     _med_analysis(conn, d)
