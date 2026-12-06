@@ -182,7 +182,7 @@ button.card { cursor: pointer; text-align: left; }
 .coach-text strong:first-child { margin-top: 0; }
 /* K3 briefing: each sentence is a button that opens the numbers behind it */
 .briefing .sentence {
-  all: unset; display: inline; cursor: pointer; border-radius: 4px;
+  cursor: pointer; border-radius: 4px; -webkit-box-decoration-break: clone; box-decoration-break: clone;
   text-decoration: underline dotted color-mix(in srgb, var(--ink) 22%, transparent); text-underline-offset: 5px;
 }
 .briefing .sentence.advice { text-decoration: underline solid color-mix(in srgb, var(--signal) 70%, transparent); }

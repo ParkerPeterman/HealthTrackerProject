@@ -212,6 +212,7 @@ export default function Today() {
 /** K3: the detailed briefing. Tap a sentence to see the observations and actions behind it. */
 function Briefing({ sections }: { sections: BriefingSection[] }) {
   const [open, setOpen] = useState<string | null>(null);
+  const toggle = (key: string) => setOpen(open === key ? null : key);
   return (
     <div className="coach-text briefing">
       {sections.map((s) => {
@@ -225,10 +226,13 @@ function Briefing({ sections }: { sections: BriefingSection[] }) {
                 const advice = x.basis.some((b) => b.kind === "action");
                 return (
                   <Fragment key={key}>
-                    <button type="button" className={`sentence${advice ? " advice" : ""}${open === key ? " open" : ""}`}
-                            aria-expanded={open === key} onClick={() => setOpen(open === key ? null : key)}>
+                    {/* a span, not a button: buttons are atomic boxes and break the paragraph's flow */}
+                    <span role="button" tabIndex={0} aria-expanded={open === key}
+                          className={`sentence${advice ? " advice" : ""}${open === key ? " open" : ""}`}
+                          onClick={() => toggle(key)}
+                          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(key); } }}>
                       {x.text}
-                    </button>{" "}
+                    </span>{" "}
                   </Fragment>
                 );
               })}
