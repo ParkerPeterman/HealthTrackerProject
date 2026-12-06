@@ -19,6 +19,84 @@ On any failure (after one retry) or if Ollama is down, a deterministic template 
 reason is stored in `recommendation.llm_check`. There are two small calls (training/recovery and
 nutrition) because 7-14B models do better with one task per call.
 
+## The detailed briefing (K)
+
+A quiet day used to read "No flags today", because the LLM only reworded fired rules. Now code
+builds descriptive observations every morning (`recommend/observations.py`): recovery against
+baselines, rules that came within a margin of firing ("HRV vs baseline -0.8 SD; flags at or
+under -1.0"), yesterday's session against its plan, today's session and its purpose, nutrition
+against targets, goal arrival ranges that beat naive, the learning records with their fixed
+confidence words, and screen-time aggregates. Each has an id, its numbers, and its own sentence.
+
+The LLM writes one section per call (recovery, training, nutrition, outlook), returning sentences
+that each cite the observations or actions they rest on. The guard checks every sentence against
+what it cites: numbers must appear there, advice only in a sentence citing an action, confidence
+words exactly as given (and never dropped), no interpretation the input doesn't make ("indicating
+fatigue", "which may affect recovery": qwen3:14b added these on the first demo runs), and the old
+bans. A section that fails after one retry falls back to its own template alone. The templates are
+the observations' sentences, so an Ollama outage still reads as a full briefing. Each sentence on
+Today opens to the numbers behind it.
+
+Near misses need the rules to say how close they came: threshold rules return `Margin`s (value,
+threshold, comparator, and the scale "near" is measured in), stored with the day's flags.
+
+## Screen and device data (I)
+
+Screen time is only worth having if it is honest about what it can't see, and if it never becomes
+a record of what was said. So:
+
+- **What is kept.** Apps (Android package or desktop window class), notification channel and
+  category, the browser tab's domain, times, how a notification was dismissed, screen and unlock
+  state. Collectors drop titles, URLs, and notification text before sending; the server keeps
+  only each event type's whitelisted fields, in the raw copy too. Messaging apps are one category
+  everywhere, never an app or a conversation.
+- **Active time only.** A screen on with no input for 5 minutes is idle, counted back from the
+  last input (awatcher already starts its idle spans there). Two kinds of real use don't touch the
+  keyboard: a video playing in the focused app, and a game played with a controller. A small
+  watcher records those as presence spans with their reason, and the server takes active time as
+  the union, so every kept minute says why. On the phone, a screen-on stretch with no app change,
+  unlock, touch, or playback start for 5 minutes is trimmed from its last event, unless the app
+  in front is playing media. Idle-but-on time is its own feature ("unattended").
+- **Missing is not zero.** A device that was off, or hasn't uploaded yet, has no day; a day counts
+  only with enough coverage, and a device counts only from the day it joined. The first 14 days
+  after a device joins are left out of the analysis (people behave differently when they know
+  they're watched).
+- **Uploads that can't lose or double data.** Every event has a device-made UUID and a sequence
+  number; the server upserts on (device, uuid) and acknowledges the highest sequence it stored, and
+  the device deletes only what was acknowledged. Spans that are still growing (an ActivityWatch
+  window, a foreground app) keep their id and are simply re-sent longer.
+
+## The notification event study (I7)
+
+Garmin's stress every ~3 minutes makes a natural experiment possible: compare the 15 minutes
+after a notification with the 15 before. Without care it finds everything, so: events near sleep
+or activity are dropped; the change is adjusted for steps, caffeine or a drink in the hour before,
+the hour of day, and other notifications in either window; channels are pooled toward their app,
+apps toward their category, categories toward the overall mean; a group whose stress was already
+moving the same way before (a pre-trend) gets no effect; each event is moved to random waking
+moments of its own day for a permutation null; and no app or channel with fewer than 30 events
+gets a finding (the H3 lesson). App opens are studied the same way but worded as association
+only: you may open an app because you're already stressed. On the demo it finds the planted work
+chat's mentions and nothing else. The first version also called a small drop after messaging
+notifications an effect; it was stress already falling beforehand, which is exactly what the
+pre-trend check is for once it isn't gated on a minimum size.
+
+Suggestions (I8) come only after evidence and climb a ladder one rung per tried experiment: mute
+the channel, batch the app, a quiet window, and uninstall only after muting and batching. Messaging
+with people is never told to go silent. Each is a B7 block experiment, graded like any action.
+
+## The Android app (J)
+
+The same React code runs in the browser and, wrapped with Capacitor, as an Android app, because a
+browser can't read usage stats, listen to notifications, keep a queue when the tailnet is down, or
+notify without a push service. The collector is native Kotlin in the same project: one app, one
+battery exemption. There is no FCM: a WorkManager job polls the server after the 07:30 and 10:30
+runs and posts local notifications from code-made texts, private on the lock screen. The device
+token is encrypted with an Android Keystore key; backups and device transfer are off; medication is
+fetched on demand and never cached. A cross-origin request from the app must carry a device token,
+and an app older than the server needs is told to update (HTTP 426). Releases are signed with a
+key kept outside the repo and served by the homelab for Obtainium.
+
 ## Every suggestion is checkable
 
 A rule emits `Action(metric, comparator, target, evaluate_on, outcome_metric)`. Each morning the

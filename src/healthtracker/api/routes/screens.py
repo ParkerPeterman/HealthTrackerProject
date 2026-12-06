@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import psycopg
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
 
 from healthtracker.api.deps import get_conn, local_date
 from healthtracker.db import fetch_all, fetch_one
@@ -230,6 +231,19 @@ def sleep_boundary(days: int = 14, end: date | None = None, conn: psycopg.Connec
                      (e - timedelta(days=days - 1), e))
     p = params(conn)
     return to_jsonable({"intended_bedtime_h": p["intended_bedtime_h"], "nights": rows})
+
+
+class BedtimeIn(BaseModel):
+    hour: float = Field(ge=20, le=27)  # local hour; 24.5 = 00:30
+
+
+@router.put("/bedtime")
+def set_bedtime(body: BedtimeIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """The intended bedtime behind "phone use after bedtime" (logged in the parameter history)."""
+    from healthtracker.stats.tuning import set_parameter
+
+    set_parameter(conn, "ANALYSIS_SCREENTIME", "intended_bedtime_h", round(body.hour * 4) / 4, "set in the app")
+    return {"intended_bedtime_h": round(body.hour * 4) / 4}
 
 
 @router.get("/focus")

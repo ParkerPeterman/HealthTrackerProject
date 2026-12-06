@@ -43,16 +43,17 @@ flowchart TD
 
 | Part | What it is |
 |---|---|
-| `src/healthtracker/ingest`, `transform` | Garmin Connect pull (`garminconnect`), FIT fallback, raw -> core parsers, overlap merge (Garmin wins) |
+| `src/healthtracker/ingest`, `transform` | Garmin Connect pull (`garminconnect`), FIT fallback, raw -> core parsers, overlap merge (Garmin wins), intraday stress, Body Battery, and steps |
 | `features` | `daily_features` (baselines over *eligible* days, HRV/RHR bands), session features, one internal load scale with sprint/jump/shoulder channels, aerobic fitness trend, sleep regularity, readiness with weights learned from how sessions went (shadow), long-term trends and WHO minutes |
 | `rules` | Starter rules + experiment protocol; thresholds live in the DB so they can be tuned without code |
-| `recommend` | Recommendation, structured actions, next-day grading, fair (state-matched) grading of advice |
-| `llm` | Ollama or OpenAI-compatible client, two small calls (training, nutrition), output guard, template fallback |
-| `stats` | Bayesian effect estimates with cited priors, doses, lags, and pooling; the OLS + HAC cross-check; exploratory screens; randomized block experiments; ranked insights; forecasts backtested against naive; change points; unusual-day explanations; a weekly shadow-comparison log |
+| `recommend` | Recommendation, structured actions, next-day grading, fair (state-matched) grading of advice, the briefing's descriptive observations |
+| `llm` | Ollama or OpenAI-compatible client; the detailed briefing, one call per section with every sentence citing its numbers; output guard; per-section template fallback |
+| `screen` + `collectors/` | Screen and device usage: device tokens and the ingest endpoint, app categories, active-time features (idle rule with media and gamepad exceptions), suggestions; the desktop/laptop ActivityWatch collector |
+| `stats` | Bayesian effect estimates with cited priors, doses, lags, and pooling; the OLS + HAC cross-check; exploratory screens; randomized block experiments; ranked insights; forecasts backtested against naive; change points; unusual-day explanations; the notification stress event study; a weekly shadow-comparison log |
 | `planning` | Season phases, a session library, and next week's plan: spacing, ramp caps, progression and deloads, WHO minutes, return to ultimate, weather, injury restrictions |
 | `medication` | Adherence tracking with approved message templates only; sensitive tables kept away from the LLM |
 | `goals` | Weight goals that set calorie/protein targets from my own energy balance; performance, health, and habit goals tracked from `daily_features` |
-| `api` + `web/` | FastAPI + React installable phone app: food (barcode scanning via Open Food Facts), water, lifts, games, weight, journal, injuries, goals |
+| `api` + `web/` | FastAPI + React app: food (barcode scanning via Open Food Facts), water, lifts, games, weight, journal, injuries, goals, Screens; installable from the browser, or as the Android app (`web/android`, Capacitor) with the phone collector, offline outbox, and local notifications |
 | `dashboard` | Streamlit + Plotly, read-only; styled like the app and usable on a phone |
 
 The schema is `db/migrations/001_schema_v3.sql` (raw / core / analytics / knowledge layers) plus
@@ -212,8 +213,8 @@ phone's token. Then grant the four permissions listed there:
 
 Samsung also puts apps to sleep on its own: Settings → Battery → *Background usage limits*. Make
 sure Training Log is in neither *Sleeping apps* nor *Deep sleeping apps*, and add it to *Never
-auto sleeping apps*. If the phone sends nothing for 6 hours while the watch shows you awake, Settings
-→ Coverage says so.
+auto sleeping apps*. If the phone sends nothing for 6 hours while the watch shows you awake, More →
+Screens → Coverage says so.
 
 Uploads run every 15 minutes on Wi-Fi and hourly on mobile data. Android keeps usage events for
 about 7 days, so if the phone can't reach the tailnet for 5 days it notifies you.
@@ -342,6 +343,7 @@ docker compose exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d healthtracker
 | 4 Learning loop: weekly stats, insights, tuning with approval, self-experiments, shadow promotion | Built. First hypotheses need about 20 days per group |
 | 5 Readiness model, clustering, change points, RAG | Readiness (v1, and v2 with learned weights), forecasts, and change points built in shadow (analysis upgrade, Nov 2026); clustering, RAG not started |
 | Analysis upgrade (brief of 2026-11-04) | Built on branch `analysis-upgrade`, one commit per item; shadow components switch on by the brief's phasing table. Demo evaluation: [docs/evaluation.md](docs/evaluation.md) |
+| Devices upgrade (screen time, Android app, detailed briefing) | Built on branch `devices-upgrade`; progress and judgment calls in [docs/devices-upgrade-progress.md](docs/devices-upgrade-progress.md). The briefing is live; screen effects and suggestions are in shadow |
 
 ## CLI
 
@@ -356,6 +358,8 @@ healthtracker evaluate [--days 14,30,60,120] [--out FILE]   # methods vs planted
 healthtracker proposals list | approve param|status ID | reject ...
 healthtracker rules list | set RULE_ID shadow|active|retired
 healthtracker components                                    # shadow parts: planned date, data gate, evidence, DUE
+healthtracker device add NAME --kind phone|desktop|laptop    # prints the device's token once
+healthtracker device list | rotate NAME
 healthtracker experiment HYPOTHESIS_ID [--start D] [--days 14]
 healthtracker status | coverage [--days N]
 ```
@@ -374,6 +378,8 @@ cd web && npm install && npm run dev               # :5173, proxies /api to :800
 cd web && npm run demo                             # no backend: mock data; phone preview at :5173/demo.html
 cd web && npx tsc -b                               # typecheck the app
 .venv/bin/streamlit run src/healthtracker/dashboard/Today.py
+scripts/build_apk.sh                               # Android app (needs JDK 21 and the Android SDK)
+.venv/bin/python scripts/screenshots.py            # README screenshots, from the demo database
 ```
 
 ## Privacy
@@ -394,9 +400,20 @@ and actions go to `LLM_BASE_URL`; point it only at a machine you control, never 
 
 Medication data (the daily check) is sensitive: it never reaches the LLM (with either provider) or the recommendation
 snapshot, the dashboard shows it only behind an opt-in toggle, demo screenshots never include it, and
-there are no push notifications (web push would route through Google's or Apple's servers). The
-sensitive tables are listed in `medication.SENSITIVE_TABLES`; a change point near a dose change is
+the phone never stores it (fetched on demand, never in the offline cache, optional fingerprint lock).
+There is no push service (web push would route through Google's or Apple's servers): the Android
+app polls the server over the tailnet and posts its own notifications, hidden on the lock screen.
+The sensitive tables are listed in `medication.SENSITIVE_TABLES`; a change point near a dose change is
 recorded only in one of them and shown nowhere.
+
+Screen data never includes notification text or titles, window titles, full URLs, or message
+content: only apps (package or window class), notification channel and category, browser domains,
+times, and screen/unlock state. Collectors drop the rest before sending and the server drops it
+again before storing (raw copies included). Messaging apps are counted as one category, never by
+app or conversation. Screen tables are commented `'screen'` (`screen.SCREEN_TABLES`) and reach the
+LLM only as the briefing's daily aggregates (late phone use, night pickups, screen time against
+usual). The Android app has backups and device transfer turned off, and keeps its token encrypted
+with an Android Keystore key. Collectors talk only to the API over the tailnet.
 
 The demo athlete's weather is synthetic and cached locally for a made-up home point; the demo and
 the tests never call Open-Meteo.

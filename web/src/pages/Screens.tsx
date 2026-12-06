@@ -334,6 +334,26 @@ function NotificationsView() {
 }
 
 // ------------------------------------------------------------------ Sleep boundary
+function BedtimeField({ hour }: { hour: number }) {
+  const run = useRun();
+  const qc = useQueryClient();
+  const hh = Math.floor(hour) % 24, mm = Math.round((hour % 1) * 60);
+  const value = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  return (
+    <label className="field">Intended bedtime
+      <input type="time" step={900} defaultValue={value} onBlur={(e) => {
+        const [h, m] = e.target.value.split(":").map(Number);
+        if (Number.isNaN(h) || e.target.value === value) return;
+        const next = (h < 12 ? h + 24 : h) + m / 60;
+        run(async () => {
+          await api.put("/screens/bedtime", { hour: next });
+          qc.invalidateQueries({ queryKey: ["screens-sleep"] });
+        }, "Bedtime saved; the nights are recounted tonight");
+      }} />
+    </label>
+  );
+}
+
 function SleepView() {
   const { data } = useQuery({ queryKey: ["screens-sleep"], queryFn: () => api.get<{ intended_bedtime_h: number; nights: Night[] }>("/screens/sleep") });
   if (!data) return <div className="empty">Loading…</div>;
@@ -347,6 +367,7 @@ function SleepView() {
         Left: phone minutes in the hour before you fell asleep (darker: after the intended bedtime,
         {` ${String(Math.floor(bed) % 24).padStart(2, "0")}:${String(Math.round((bed % 1) * 60)).padStart(2, "0")}`}). Right: the first hour after waking.
       </p>
+      <BedtimeField hour={bed} />
       <div className="boundary">
         {[...data.nights].reverse().map((n) => (
           <div key={n.date} className="b-row">
