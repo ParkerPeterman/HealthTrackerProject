@@ -98,6 +98,7 @@ def bins(x: list[Interval], t0: float, n: int, width: float) -> np.ndarray:
 class DeviceTime:
     device_id: int
     kind: str
+    joined: date | None = None
     active: list[Interval] = field(default_factory=list)
     unattended: list[Interval] = field(default_factory=list)
     by_cat: dict[str, list[Interval]] = field(default_factory=lambda: defaultdict(list))
@@ -212,6 +213,7 @@ def load(conn: psycopg.Connection, lo: datetime, hi: datetime, p: dict) -> tuple
             dt = phone_time(dev, sessions, presence, marks, p["idle_minutes"] * 60)
         else:
             dt = desktop_time(dev, sessions, presence)
+        dt.joined = dev["joined_on"]
         start = datetime.combine(dev["joined_on"], datetime.min.time(), UTC).timestamp()
         end = _ts(last["t"]) if last and last["t"] else start
         dt.covered = subtract([(max(start, lo.timestamp()), min(end, hi.timestamp()))] if end > start else [],
@@ -275,6 +277,7 @@ def day_rows(conn: psycopg.Connection, d: date, tz: ZoneInfo, devs: list[DeviceT
     notifs = fetch_all(conn, """SELECT device_id, posted_at, removal_reason, woke_screen FROM core.notification_event
                                 WHERE posted_at >= %s AND posted_at < %s""",
                        (datetime.fromtimestamp(t0, UTC), datetime.fromtimestamp(t1, UTC)))
+    devs = [x for x in devs if x.joined is None or x.joined <= d]  # a device counts from the day it joined
     phones = [x for x in devs if x.kind == "phone"]
     computers = [x for x in devs if x.kind != "phone"]
     comp_active = norm(iv for x in computers for iv in _clip(x.active, t0, t1))
