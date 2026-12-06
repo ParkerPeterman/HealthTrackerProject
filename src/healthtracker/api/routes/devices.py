@@ -88,6 +88,19 @@ async def ingest_screen(request: Request, conn: psycopg.Connection = Depends(get
     return result
 
 
+@router.get("/screen/settings")
+def screen_settings(request: Request, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """For collectors and the installer: the idle threshold, and a check that the token works."""
+    if not on_tailnet(request):
+        raise HTTPException(403, "only reachable on the tailnet")
+    device = device_for_token(conn, bearer(request))
+    if not device:
+        raise HTTPException(401, "unknown or missing device token")
+    row = fetch_one(conn, """SELECT value FROM analytics.rule_parameter
+                             WHERE rule_id = 'ANALYSIS_SCREENTIME' AND name = 'idle_minutes'""")
+    return {"device": device["name"], "kind": device["kind"], "idle_minutes": int(row["value"]) if row else 5}
+
+
 @router.get("/devices")
 def devices(conn: psycopg.Connection = Depends(get_conn)) -> list[dict]:
     return to_jsonable(list_devices(conn))

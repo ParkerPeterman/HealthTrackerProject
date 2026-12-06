@@ -8,6 +8,7 @@ e.g. game) when that is one of ours, otherwise 'other'. The owner edits mappings
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 import psycopg
@@ -43,6 +44,8 @@ def resolve(mapping: dict[tuple[str, str], str], app: str, domain: str | None = 
             device_kind: str = "phone") -> str:
     kind = "package" if device_kind == "phone" else "window_class"
     app_cat = mapping.get((kind, app)) or mapping.get(("package", app)) or mapping.get(("window_class", app))
+    if not app_cat and (stem := re.sub(r"[_-]?\d+$", "", app)) != app:  # steam_app_1234 -> steam_app
+        app_cat = mapping.get((kind, stem))
     if domain:
         parts = domain.split(".")
         for i in range(len(parts) - 1):  # mail.google.com, then google.com

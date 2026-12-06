@@ -107,7 +107,7 @@ def clean_event(ev: dict, device: dict, mapping: dict) -> tuple[str, dict]:
         elif f == "app_version":
             row[f] = str(v)[:40]
         else:
-            row[f] = _short(v, f, 120 if f in ("app", "package", "channel_id") else 40)
+            row[f] = _short(v, f, {"app": 120, "package": 120, "channel_id": 120, "source_event": 200}.get(f, 40))
     if kind == "screen_session":
         if not row.get("app"):
             raise BadEvent("app missing")
