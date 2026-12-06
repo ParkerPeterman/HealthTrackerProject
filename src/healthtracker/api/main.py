@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from healthtracker.api.routes import (
     body,
     coach,
+    devices,
     food,
     goals,
     medication,
@@ -27,7 +28,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 app = FastAPI(title="Health & Training Tracker", version="0.1.0")
 for r in (settings.router, goals.router, food.router, water.router, training.router, perftests.router,
-          body.router, coach.router, medication.router):
+          body.router, coach.router, medication.router, devices.router):
     app.include_router(r)
 
 

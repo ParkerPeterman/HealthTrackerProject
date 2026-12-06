@@ -16,6 +16,8 @@ proposals_app = typer.Typer(help="Review rule changes proposed by the weekly job
 rules_app = typer.Typer(help="Inspect and change rule status", no_args_is_help=True)
 app.add_typer(proposals_app, name="proposals")
 app.add_typer(rules_app, name="rules")
+device_app = typer.Typer(help="Phones and computers that send screen usage (Section I)", no_args_is_help=True)
+app.add_typer(device_app, name="device")
 
 
 def _setup_logging(verbose: bool = False) -> None:
@@ -305,6 +307,47 @@ def rules_set(rule_id: str, status_: str = typer.Argument(..., metavar="STATUS",
             raise typer.BadParameter(f"unknown rule {rule_id}")
         set_status(conn, rule_id, status_)
     typer.echo(f"{rule_id} -> {status_}")
+
+
+@device_app.command("add")
+def device_add(name: str, kind: str = typer.Option(..., "--kind", help="phone, desktop, or laptop")) -> None:
+    """Register a device and print its token once. Put it in the app or the collector installer."""
+    from healthtracker.screen.devices import add_device
+
+    with connect() as conn:
+        try:
+            dev_id, token = add_device(conn, name, kind)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"device {dev_id} ({kind}) added. Its token, shown only this once:\n\n  {token}\n")
+    typer.echo("Paste it into the app (Settings > This device) or give it to collectors/desktop/install.sh.")
+
+
+@device_app.command("list")
+def device_list() -> None:
+    from healthtracker.screen.devices import list_devices
+
+    with connect() as conn:
+        rows = list_devices(conn)
+    if not rows:
+        typer.echo("No devices yet: healthtracker device add <name> --kind phone|desktop|laptop")
+    for r in rows:
+        seen = f"{r['last_seen']:%Y-%m-%d %H:%M}" if r["last_seen"] else "never"
+        typer.echo(f"{r['id']:3} {r['name']:20} {r['kind']:8} last seen {seen:16} seq {r['last_seq']:>8} "
+                   f"{r['app_version'] or ''}{'' if r['active'] else '  (inactive)'}")
+
+
+@device_app.command("rotate")
+def device_rotate(name: str) -> None:
+    """Issue a new token (the old one stops working at once)."""
+    from healthtracker.screen.devices import rotate_token
+
+    with connect() as conn:
+        try:
+            token = rotate_token(conn, name)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"new token for {name}, shown only this once:\n\n  {token}\n")
 
 
 if __name__ == "__main__":
