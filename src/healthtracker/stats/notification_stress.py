@@ -277,14 +277,14 @@ def study(ctx: dict, events: list[dict], kind: str, mapping, labels, tz, p: dict
         p_perm = float((np.sum(np.abs(nulls - centre) >= abs(r["mean"] - centre)) + 1) / (len(nulls) + 1)) if len(nulls) else None
         p_dir = float(stats.norm.cdf(abs(est) / sd)) if sd > 0 else None
         lo80, hi80 = est - 1.2816 * sd, est + 1.2816 * sd
-        # already moving the same way beforehand, by at least half as much: not an effect of the event
+        credible = (lo80 > 0 or hi80 < 0) and p_perm is not None and p_perm < 0.05
+        # a change that would count, but stress was already moving the same way beforehand, by at
+        # least half as much: not an effect of the event (only asked of changes that would count)
         pre_trend = bool(abs(r["trend"]) >= 0.5 * abs(r["mean"] - centre) and np.sign(r["trend"]) == np.sign(r["mean"] - centre))
         if r["n"] < min_n:
             status = "too_early"
-        elif pre_trend:
-            status = "pre_trend"
-        elif (lo80 > 0 or hi80 < 0) and p_perm is not None and p_perm < 0.05:
-            status = "effect"
+        elif credible:
+            status = "pre_trend" if pre_trend else "effect"
         else:
             status = "no_effect"
         label = "Messaging (people)" if pkg == MESSAGING else labels.get(pkg, pkg)

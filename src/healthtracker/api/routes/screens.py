@@ -215,7 +215,7 @@ def notifications(days: int = 28, end: date | None = None, conn: psycopg.Connect
                     "wakes_per_day": round(m["wakes"] / days, 1),
                     "effect": None if not eff else {k: eff.get(k) for k in (
                         "status", "estimate", "lo80", "hi80", "n_events", "confidence", "text")}})
-    out.sort(key=lambda r: -r["n"])
+    out.sort(key=lambda r: (not (r["effect"] and r["effect"]["status"] == "effect"), -r["n"]))  # findings first
     return to_jsonable({"days": days, "channels": out, "effects_live": live})
 
 

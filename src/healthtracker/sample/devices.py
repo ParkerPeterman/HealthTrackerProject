@@ -194,7 +194,7 @@ class Devices:
             g0 = local(d, float(rng.uniform(20.5, 22.0)))
             g1 = g0 + timedelta(minutes=float(rng.uniform(45, 110)))
             if not any(a < g1 and g0 < b for a, b in busy):
-                self.session(dev, "steam_app_1172470", g0, g1, tz)
+                self.session(dev, "demo-game", g0, g1, tz)
                 self.presence(dev, "game_in", g0, g0 + timedelta(minutes=3), "active", "input", tz)
                 self.presence(dev, "game_idle", g0 + timedelta(minutes=3), g1, "idle", None, tz)
                 self.presence(dev, "game_pad", g0 + timedelta(minutes=3), g1, "active", "gamepad", tz)
@@ -262,6 +262,7 @@ def generate_devices(conn: psycopg.Connection, start: date, end: date, seed: int
     upsert(conn, "knowledge.app_category", [
         {"kind": "package", "pattern": PLANT_APP, "category": "work", "label": "Team chat (demo)", "source": "seed"},
         {"kind": "package", "pattern": NOISY_APP, "category": "shopping", "label": "Shop (demo)", "source": "seed"},
+        {"kind": "window_class", "pattern": "demo-game", "category": "games", "label": "A game (demo)", "source": "seed"},
     ], conflict=["kind", "pattern"])
     g = Devices(conn, start, end, seed)
     phone = g.add_device("demo-phone", "phone", start)
@@ -277,7 +278,8 @@ def generate_devices(conn: psycopg.Connection, start: date, end: date, seed: int
             g.desktop_day(desk, d, busy)
         d += timedelta(days=1)
     n = g.write() + g.plant_sleep(sleeps)
-    last = datetime.combine(end, datetime.min.time(), TZ) + timedelta(hours=23, minutes=45)
+    last = min(datetime.combine(end, datetime.min.time(), TZ) + timedelta(hours=23, minutes=45),
+               datetime.now(TZ) - timedelta(minutes=7))  # a demo ending today has synced a few minutes ago
     for dev, seq in ((phone, len(g.rows["unlock_event"])), (desk, len(g.rows["screen_session"]))):
         execute(conn, "UPDATE core.device SET last_seen = %s, last_seq = %s WHERE id = %s", (last, seq, dev))
     return n, g.bumps
