@@ -5,9 +5,14 @@ rule-based recommendations in code, and uses a local LLM **only to phrase them**
 coaching message. Everything runs on my own machine.
 
 <p>
-  <img src="docs/screenshots/app-today.png" width="230" alt="Tracker app: today's coaching">
+  <img src="docs/screenshots/app-today.png" width="230" alt="Tracker app: today's recovery, load, and coaching">
+  <img src="docs/screenshots/app-briefing.png" width="230" alt="Tracker app: the morning briefing, one sentence opened to the numbers behind it">
+  <img src="docs/screenshots/app-screens-today.png" width="230" alt="Screens: today's timeline across phone and desktop, with Garmin stress, sleep, and notifications">
+</p>
+<p>
   <img src="docs/screenshots/app-food.png" width="230" alt="Tracker app: food log">
   <img src="docs/screenshots/app-coach.png" width="230" alt="Tracker app: a rule change awaiting approval">
+  <img src="docs/screenshots/app-screens-notifications.png" width="230" alt="Screens: notifications by app and channel, with the stress finding and a suggestion to try">
 </p>
 
 *Screenshots use the synthetic demo athlete; no real health data is in this repo.*
@@ -175,6 +180,13 @@ the tailnet.
 and category, browser *domain*, times, durations, how a notification was dismissed, and screen and
 unlock state. Never notification text or titles, window titles, full URLs, or message content.
 Messaging apps are counted as `messaging_people` and never looked at more closely.
+
+<p>
+  <img src="docs/screenshots/app-screens-week.png" width="200" alt="Screens: hour-by-day heatmap of screen minutes">
+  <img src="docs/screenshots/app-screens-sleep.png" width="200" alt="Screens: phone use before sleep and after waking, night over night">
+  <img src="docs/screenshots/app-screens-focus.png" width="200" alt="Screens: deep-work blocks by day and app switches an hour">
+  <img src="docs/screenshots/app-screens-coverage.png" width="200" alt="Screens: each device's last sync and two weeks of coverage">
+</p>
 
 ### Register each device
 
