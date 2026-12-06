@@ -28,7 +28,7 @@ FUTURE_SLACK = timedelta(minutes=10)
 TYPES: dict[str, tuple[str, tuple[str, ...]]] = {
     "screen_session": ("core.screen_session", ("app", "domain", "hint", "start_utc", "end_utc", "tz_offset_min",
                                                "source_event")),
-    "presence": ("core.presence_span", ("state", "active_reason", "start_utc", "end_utc", "tz_offset_min")),
+    "presence": ("core.presence_span", ("state", "active_reason", "app", "start_utc", "end_utc", "tz_offset_min")),
     "notification": ("core.notification_event", ("package", "channel_id", "category", "posted_at", "removed_at",
                                                  "removal_reason", "screen_on_at_post", "woke_screen",
                                                  "seconds_to_pickup", "tz_offset_min")),
@@ -120,8 +120,8 @@ def clean_event(ev: dict, device: dict, mapping: dict) -> tuple[str, dict]:
         raise BadEvent("state must be active or idle")
     if kind == "presence" and row.get("active_reason") not in (None, "input", "media", "gamepad"):
         raise BadEvent("active_reason must be input, media, or gamepad")
-    if kind == "unlock" and row.setdefault("kind", "unlock") not in ("unlock", "screen_on"):
-        raise BadEvent("kind must be unlock or screen_on")
+    if kind == "unlock" and row.setdefault("kind", "unlock") not in ("unlock", "screen_on", "interaction"):
+        raise BadEvent("kind must be unlock, screen_on, or interaction")
     if kind == "gap" and row.get("reason") not in ("off", "no_data", "collector_stopped"):
         raise BadEvent("reason must be off, no_data, or collector_stopped")
     for a, b in (("start_utc", "end_utc"), ("posted_at", "removed_at")):

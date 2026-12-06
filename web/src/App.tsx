@@ -1,4 +1,5 @@
 import { NavLink, Route, Routes } from "react-router-dom";
+import { NetBanner } from "./components/NetBanner";
 import { Icon } from "./components/ui";
 import Body from "./pages/Body";
 import Food from "./pages/Food";
@@ -27,6 +28,7 @@ export default function App() {
   return (
     <>
       <main className="app">
+        <NetBanner />
         <Routes>
           <Route path="/" element={<Today />} />
           <Route path="/food" element={<Food />} />

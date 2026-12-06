@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     api_port: int = 8000
     dashboard_port: int = 8501
     web_dist: Path = REPO_ROOT / "web" / "dist"
+    apk_dir: Path = REPO_ROOT / "data" / "apk"  # J6: signed APKs and version.json, served at /downloads/
 
 
 @lru_cache

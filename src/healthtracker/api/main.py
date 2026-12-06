@@ -6,10 +6,12 @@ import logging
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from healthtracker.api.routes import (
+    app_support,
     body,
     coach,
     devices,
@@ -27,7 +29,15 @@ from healthtracker.db import current_url
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 app = FastAPI(title="Health & Training Tracker", version="0.1.0")
-for r in (settings.router, goals.router, food.router, water.router, training.router, perftests.router,
+# J3: the Capacitor app calls the API from its own origin. AppGate requires a device token on
+# those requests and turns away an app older than the server needs; CORS (outermost) answers
+# preflights and labels every reply, the gate's included.
+app.add_middleware(app_support.AppGate)
+app.add_middleware(CORSMiddleware, allow_origins=list(app_support.APP_ORIGINS), allow_credentials=False,
+                   allow_methods=["GET", "POST", "PUT", "DELETE"],
+                   allow_headers=["Authorization", "Content-Type", "X-App-Version"],
+                   expose_headers=["X-API-Version", "X-Min-App-Version"])
+for r in (app_support.router, settings.router, goals.router, food.router, water.router, training.router, perftests.router,
           body.router, coach.router, medication.router, devices.router):
     app.include_router(r)
 

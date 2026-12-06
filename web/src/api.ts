@@ -1,4 +1,6 @@
 // Thin fetch wrapper. The API speaks metric; the UI converts for display.
+import { isNative, nativeConfig } from "./native";
+import { enqueue, flush, queueable, recall, remember, setStatus, withClientId } from "./offline";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -10,13 +12,48 @@ export class ApiError extends Error {
 // instead of the API. Production builds drop this branch.
 const DEMO = import.meta.env.MODE === "demo";
 
+// J1/J3: in the Android app the API is the homelab over the tailnet, called with this
+// device's token and the app's version; in a browser it is the same origin, as before.
+async function send(method: string, path: string, body?: unknown): Promise<Response> {
+  const cfg = await nativeConfig();
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (isNative) {
+    if (!cfg.apiUrl || !cfg.token) {
+      setStatus({ needsToken: true });
+      throw new ApiError(401, "Connect this phone first: More > Settings > This device");
+    }
+    headers.Authorization = `Bearer ${cfg.token}`;
+    headers["X-App-Version"] = String(cfg.versionCode);
+  }
+  return fetch(`${cfg.apiUrl ?? ""}/api${path}`, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   if (DEMO) return (await import("./demo/mock")).mockRequest<T>(method, path, body);
-  const res = await fetch(`/api${path}`, {
-    method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  body = withClientId(method, path, body);
+  let res: Response;
+  try {
+    res = await send(method, path, body);
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    // J2: no tailnet. Reads fall back to the last copy; some writes wait in the outbox.
+    if (method === "GET") {
+      const hit = recall(path);
+      setStatus({ offline: true, lastSynced: hit?.at ?? null });
+      if (hit) return hit.data as T;
+      throw new ApiError(0, "Offline, and nothing saved for this screen yet");
+    }
+    if (queueable(method, path)) {
+      enqueue(method, path, body);
+      return { id: -1, queued: true } as T;
+    }
+    setStatus({ offline: true });
+    throw new ApiError(0, "Offline: this change needs the tailnet. Try again when you're connected");
+  }
+  if (res.status === 426) setStatus({ updateRequired: true });
   if (!res.ok) {
     let msg = res.statusText;
     try {
@@ -28,7 +65,16 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     }
     throw new ApiError(res.status, msg);
   }
-  return res.json() as Promise<T>;
+  const data = (await res.json()) as T;
+  if (method === "GET") remember(path, data);
+  else setStatus({ offline: false });
+  void flush(send);
+  return data;
+}
+
+/** Replay anything queued offline (on reconnect and when the app comes back to the front). */
+export function replayOutbox() {
+  if (!DEMO) void flush(send);
 }
 
 export const api = {

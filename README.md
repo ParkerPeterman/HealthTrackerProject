@@ -161,6 +161,105 @@ and the installed app picks up the new version the next time it is opened or bro
 Android does not refresh an installed app's home-screen **icon**; uninstall and reinstall the app to
 get a new one (your data is on the computer, so nothing is lost).
 
+## Android app and screen time
+
+The same React app also comes as an Android app (Capacitor). It adds what a browser can't: it
+works offline (recent screens are kept, and food, water, journal, tags, and check-ins wait in an
+outbox until the tailnet is back), it posts local notifications (briefing ready, check-ins,
+experiment days) by polling the server, with no outside push service, and it collects phone
+screen time. Computers send screen time through a small ActivityWatch collector. Nothing leaves
+the tailnet.
+
+**What is collected, and what never is.** Apps (package or window class), notification channel
+and category, browser *domain*, times, durations, how a notification was dismissed, and screen and
+unlock state. Never notification text or titles, window titles, full URLs, or message content.
+Messaging apps are counted as `messaging_people` and never looked at more closely.
+
+### Register each device
+
+```bash
+docker compose run --rm api healthtracker device add phone   --kind phone     # prints a token once
+docker compose run --rm api healthtracker device add desktop --kind desktop
+docker compose run --rm api healthtracker device add laptop  --kind laptop
+docker compose run --rm api healthtracker device list
+```
+
+A lost token can be replaced with `healthtracker device rotate <name>`.
+
+### Install the app on the phone
+
+The homelab serves the newest signed build at `https://<machine>.<tailnet>.ts.net/downloads/`.
+
+- **Obtainium (recommended, keeps it updated):** add an app with source *HTML*, URL
+  `https://<machine>.<tailnet>.ts.net/downloads/`. It finds `training-log-<version>.apk` on the
+  page. The app also shows a "new version available" line when the server has a newer build.
+- **By USB:** turn on developer options (Settings → About phone → Software information → tap
+  *Build number* seven times), then Settings → Developer options → *USB debugging*. Then
+  `adb install -r data/apk/training-log-<version>.apk`.
+- **Wireless debugging:** Developer options → *Wireless debugging* → *Pair device with pairing
+  code*, then on the computer `adb pair <ip>:<pair-port>` (enter the code), `adb connect <ip>:<port>`,
+  and `adb install -r …` as above.
+
+Open the app → More → Settings → **This device**: the `https://` address from Tailscale and the
+phone's token. Then grant the four permissions listed there:
+
+| Permission | On the phone (One UI) | Or with adb |
+|---|---|---|
+| Usage access | Settings → Apps → ⋮ → Special access → Usage data access → Training Log | `adb shell appops set org.healthtracker.app GET_USAGE_STATS allow` |
+| Notification access | Settings → Notifications → Advanced settings → Notification access → Training Log | `adb shell cmd notification allow_listener org.healthtracker.app/org.healthtracker.app.collector.NotifListener` |
+| Battery: Unrestricted | Settings → Apps → Training Log → Battery → *Unrestricted* | `adb shell dumpsys deviceidle whitelist +org.healthtracker.app` |
+| Notifications | the app asks; or Settings → Apps → Training Log → Notifications | `adb shell pm grant org.healthtracker.app android.permission.POST_NOTIFICATIONS` |
+
+Samsung also puts apps to sleep on its own: Settings → Battery → *Background usage limits*. Make
+sure Training Log is in neither *Sleeping apps* nor *Deep sleeping apps*, and add it to *Never
+auto sleeping apps*. If the phone sends nothing for 6 hours while the watch shows you awake, Settings
+→ Coverage says so.
+
+Uploads run every 15 minutes on Wi-Fi and hourly on mobile data. Android keeps usage events for
+about 7 days, so if the phone can't reach the tailnet for 5 days it notifies you.
+
+**Budgets to check after a week:** battery about 0.2-1% a day
+(`adb shell dumpsys batterystats --charged org.healthtracker.app`, see *Estimated power use*),
+uploads under 20 MB a month (Settings → Connections → Data usage → Training Log), and about
+0.4 MB a day of screen data on the server (`healthtracker device list`, and the Coverage page).
+
+### Build the app yourself
+
+```bash
+scripts/build_apk.sh --new-keystore   # once: makes ~/.config/healthtracker/keystore.jks
+scripts/build_apk.sh                  # builds, signs, and publishes to data/apk/ (served at /downloads/)
+```
+
+It needs JDK 21 and the Android SDK (platform 36); the script looks in `~/Android/jdk` and
+`~/Android/sdk`, or `JAVA_HOME` and `ANDROID_HOME`. **Back up the signing key**
+(`~/.config/healthtracker/keystore.jks` and `keystore.properties`) somewhere off the machine, e.g.
+an encrypted USB stick or a password manager's file attachment. Android only installs an update
+signed with the same key; without it the app has to be uninstalled, and its offline outbox and
+unsent screen data go with it.
+
+### Desktop and laptop collector
+
+```bash
+collectors/desktop/install.sh     # on each computer; asks once for the API address and token
+```
+
+It installs ActivityWatch's server and [awatcher](https://github.com/2e3s/awatcher) in your home
+directory (no sudo), a small watcher for media playback and gamepad play, and a systemd user
+timer that sends screen time every 5 minutes (with a queue on disk for when the tailnet is down).
+Running it again upgrades or repairs it.
+
+- **Idle:** a screen that is on with no input for 5 minutes is idle, counted from the last input
+  (`ANALYSIS_SCREENTIME.idle_minutes`). Video playing in the focused app, or a game played with
+  a controller, still counts as use; each span records which rule kept it (input, media, gamepad).
+- **KDE Plasma (Wayland):** works as is (awatcher uses a KWin script).
+- **GNOME (Wayland):** install the *Focused Window D-Bus* extension, or the focused window is unknown.
+- **One manual step:** install the ActivityWatch browser extension (*aw-watcher-web*, from the
+  Firefox or Chrome add-on store) for per-site time. Without it, browser time counts as `browser`.
+  Private windows are recorded without a domain.
+
+Check it with `systemctl --user status aw-server awatcher ht-media-watch aw-push.timer` and
+`python3 ~/.local/share/healthtracker-collector/aw_push.py --dry-run`.
+
 ## Dashboard
 
 The dashboard (`:8501`, or `:8443` through Tailscale, or *More → Dashboard* in the app) is the

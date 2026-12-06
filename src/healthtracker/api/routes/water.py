@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from uuid import UUID
 
 import psycopg
 from fastapi import APIRouter, Depends
@@ -24,6 +25,7 @@ FALLBACK_ML = 2500
 class WaterIn(BaseModel):
     ml: float = Field(gt=0, le=5000)
     ts: datetime | None = None
+    client_uuid: UUID | None = None  # J2: offline queue replay
 
 
 @router.get("/water/{day}")
@@ -45,8 +47,11 @@ def water_day(day: date, conn: psycopg.Connection = Depends(get_conn)) -> dict:
 
 @router.post("/water")
 def add_water(body: WaterIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    if body.client_uuid and (seen := fetch_one(conn, "SELECT id, ts, ml FROM core.water_entry WHERE client_uuid = %s",
+                                               (body.client_uuid,))):
+        return to_jsonable({**seen, "replayed": True})
     ts = body.ts or now_local(conn)
-    wid = insert(conn, "core.water_entry", {"ts": ts, "ml": round(body.ml, 1)})
+    wid = insert(conn, "core.water_entry", {"ts": ts, "ml": round(body.ml, 1), "client_uuid": body.client_uuid})
     return to_jsonable({"id": wid, "ts": ts, "ml": body.ml})
 
 

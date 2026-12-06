@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, type Medication, type MedicationCard, type MedicationToday, type MedStatus } from "../api";
+import { isNative, Tracker } from "../native";
 import { useRun } from "../components/ui";
 import { isoDate } from "../dates";
 
@@ -84,7 +85,44 @@ export function MedicationLines({ date }: { date: string }) {
 }
 
 /** Settings: medications, dated dose changes, and the crisis line. */
+// J5: an optional fingerprint/PIN lock in front of the medication settings (Android app only).
+const LOCK_KEY = "ht_med_lock";
+function lockOn() {
+  try { return localStorage.getItem(LOCK_KEY) === "1"; } catch { return false; }
+}
+
 export function MedicationSettings() {
+  const [unlocked, setUnlocked] = useState(!isNative || !lockOn());
+  const [lock, setLock] = useState(lockOn());
+  if (!unlocked) {
+    return (
+      <section className="card stack">
+        <h3>Medication</h3>
+        <p className="tiny muted" style={{ margin: 0 }}>Locked on this phone.</p>
+        <button className="btn" onClick={async () => {
+          const r = await Tracker.unlock({ title: "Unlock medication" });
+          if (r.unlocked) setUnlocked(true);
+        }}>Unlock</button>
+      </section>
+    );
+  }
+  return (
+    <>
+      <MedicationSettingsInner />
+      {isNative && (
+        <label className="row tiny muted" style={{ marginTop: -6, paddingLeft: 4 }}>
+          <input type="checkbox" checked={lock} onChange={(e) => {
+            try { localStorage.setItem(LOCK_KEY, e.target.checked ? "1" : "0"); } catch { /* blocked */ }
+            setLock(e.target.checked);
+          }} />
+          Ask for fingerprint or PIN before showing medication settings on this phone
+        </label>
+      )}
+    </>
+  );
+}
+
+function MedicationSettingsInner() {
   const qc = useQueryClient();
   const run = useRun();
   const { data } = useQuery({ queryKey: ["medications"], queryFn: () => api.get<Medication[]>("/medications") });
@@ -98,8 +136,9 @@ export function MedicationSettings() {
     <section className="card stack">
       <h3>Medication</h3>
       <p className="tiny muted" style={{ margin: 0 }}>
-        A one-tap daily check on Today. This stays on this machine: it is never sent to the coaching model, the dashboard
-        hides it unless you turn it on, and there are no push notifications. The app never gives medication advice.
+        A one-tap daily check on Today. It is never sent to the coaching model, the dashboard hides it unless you turn it
+        on, and the phone never stores it: check-in notifications are local, from fixed wordings, and hidden on the lock
+        screen. The app never gives medication advice.
       </p>
       {(data ?? []).map((m) => {
         const c = change[m.id] ?? { date: isoDate(), dose: "" };

@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, PHASE_LABEL, type Profile, type SeasonData, type Target, type ZonesData } from "../api";
 import { Chips, Icon, Stepper, useProfile, useRun } from "../components/ui";
+import { DeviceCard } from "../components/DeviceCard";
 import { MedicationSettings } from "./Medication";
 import { dashboardUrl } from "./More";
 
@@ -22,7 +23,20 @@ export default function Settings() {
     qc.invalidateQueries();
   }, "Profile saved");
 
-  if (!p) return <div className="empty">Loading…</div>;
+  if (!p) {
+    // A fresh phone can't load the profile until it is connected, so the connection card comes first.
+    return (
+      <div className="stack">
+        <header className="topbar">
+          <button className="btn ghost icon-btn" onClick={() => navigate(-1)} aria-label="Back"><Icon name="back" /></button>
+          <h1>Settings</h1>
+          <span style={{ width: 40 }} />
+        </header>
+        <DeviceCard />
+        <div className="empty">Loading…</div>
+      </div>
+    );
+  }
   const prefs = p.training_prefs;
   const setPrefs = (patch: Partial<Profile["training_prefs"]>) => setP({ ...p, training_prefs: { ...prefs, ...patch } });
   const heightIn = p.height_cm ? Math.round(p.height_cm / 2.54) : null;
@@ -90,6 +104,7 @@ export default function Settings() {
 
       <SeasonCard />
 
+      <DeviceCard />
       <MedicationSettings />
 
       <Targets />
