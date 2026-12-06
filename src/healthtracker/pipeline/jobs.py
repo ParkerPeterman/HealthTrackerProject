@@ -191,6 +191,14 @@ def _medication_messages(d: date) -> int:
         return build_messages(conn, d)
 
 
+def _screen_step(start: date, end: date) -> int:
+    """I5: screen-time features; the nightly run redoes the last 3 days for late uploads."""
+    from healthtracker.screen.features import build_screen_features
+
+    with connect() as conn:
+        return build_screen_features(conn, start, end)
+
+
 def _rules_and_recommendation(d: date) -> tuple[int, int]:
     with connect() as conn:
         ctx, results = run_rules(conn, d)
@@ -221,6 +229,7 @@ def nightly(d: date | None = None, skip_ingest: bool = False, use_llm: bool | No
     run_step("nightly", "baselines", lambda: _baselines_step(d), report)
     run_step("nightly", "fitness", lambda: _fitness_step(d), report)
     run_step("nightly", "medication_features", lambda: _medication_step(d), report)
+    run_step("nightly", "screen_features", lambda: _screen_step(d - timedelta(days=3), d), report)
 
     def grade() -> int:
         from healthtracker.planning.weekly import link_planned
@@ -326,6 +335,7 @@ def backfill(start: date, end: date, llm_days: int = 0, weekly_every: int = 7) -
     run_step("backfill", "daily_features", features, report)
     run_step("backfill", "baselines", lambda: _baselines_step(end, start - timedelta(days=60)), report)
     run_step("backfill", "medication_features", lambda: _medication_step(end), report)
+    run_step("backfill", "screen_features", lambda: _screen_step(start, end), report)
     run_step("backfill", "fitness", lambda: _fitness_step(end), report)
 
     def days() -> int:

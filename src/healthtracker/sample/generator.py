@@ -736,7 +736,11 @@ def generate(conn: psycopg.Connection, days: int = 180, end: date | None = None,
 
     gen = Generator(conn, days=days, end=end, seed=seed)
     counts = gen.run()
-    counts["raw"] += generate_intraday(conn, gen.start, gen.end, seed)  # I2, its own random stream
+    from healthtracker.sample.devices import generate_devices
+
+    # I10: a phone and a desktop (own stream), then intraday stress with the notification plant
+    counts["screen"], bumps = generate_devices(conn, gen.start, gen.end, seed)
+    counts["raw"] += generate_intraday(conn, gen.start, gen.end, seed, bumps)  # I2, its own random stream
     # Phase-2 style: the fixed-target starter rules are live in the demo.
     execute(conn, "UPDATE analytics.rule SET status = 'active' WHERE rule_id = ANY(%s)", (list(DEMO_ACTIVE_RULES),))
     # Start the caffeine cutoff at a guess (16:00): the weekly job should find 14:00 in the data.

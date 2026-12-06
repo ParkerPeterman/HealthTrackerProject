@@ -6,7 +6,7 @@ advice only comes from rule actions. The LLM may reword and combine these senten
 ids, and may use no number that isn't in what it cites (llm/guard.py).
 
 Sections (one LLM call each): recovery, training, nutrition, outlook. Groups within them:
-recovery, near_miss, training, nutrition, outlook, learning (and screens, once Section I exists).
+recovery, near_miss, training, nutrition, outlook, learning, and screens (Section I aggregates).
 
 Each source is read on its own and fails soft: one broken source drops its observations, never
 the briefing. Medication stays apart: nothing here reads the medication tables (a test checks
@@ -436,6 +436,34 @@ def learning(conn) -> list[Observation]:
     return out
 
 
+# ------------------------------------------------------------------ screens (Section I)
+def screens(conn, d: date) -> list[Observation]:
+    """Aggregates only, from complete days: last night's phone use after the intended bedtime and
+    pickups in the night, and yesterday's screen minutes against the usual. Never an app."""
+    rows = {r["date"]: r for r in fetch_all(conn, """
+        SELECT date, active_min, after_bedtime_min, night_pickups FROM analytics.screen_daily
+        WHERE device_id = 0 AND complete AND date BETWEEN %s AND %s""", (d - timedelta(days=29), d))}
+    out = []
+    night = rows.get(d)
+    if night and night["after_bedtime_min"] is not None:
+        late, picks = _n(night["after_bedtime_min"]), night["night_pickups"] or 0
+        text = (f"Last night the phone was in use for {late} min after the intended bedtime" if late
+                else "Last night the phone wasn't used after the intended bedtime")
+        text += f", with {picks} pickup{'s' if picks != 1 else ''} during the night." if picks else "."
+        out.append(Observation("scr.night", "recovery", "screens", text,
+                               {"after_bedtime_min": late, "night_pickups": picks}))
+    y = rows.get(d - timedelta(days=1))
+    usual = sorted(float(r["active_min"]) for k, r in rows.items() if k < d - timedelta(days=1) and r["active_min"] is not None)
+    if y and y["active_min"] is not None and len(usual) >= 7:
+        med = usual[len(usual) // 2]
+        diff = float(y["active_min"]) - med
+        out.append(Observation("scr.yesterday", "recovery", "screens",
+                               f"Screen time yesterday was {hm(y['active_min'])}, "
+                               f"{hm(abs(diff))} {'more' if diff >= 0 else 'less'} than the usual {hm(med)}.",
+                               {"screen": hm(y["active_min"]), "usual": hm(med)}))
+    return out
+
+
 # ------------------------------------------------------------------ all together
 def build_observations(conn: psycopg.Connection, d: date, snapshot: dict, display: Display,
                        history_days: int = 0, params: dict | None = None) -> list[Observation]:
@@ -451,6 +479,7 @@ def build_observations(conn: psycopg.Connection, d: date, snapshot: dict, displa
         ("nutrition", lambda: nutrition(conn, d, display)),
         ("outlook", lambda: outlook(conn, d, display)),
         ("learning", lambda: learning(conn)),
+        ("screens", lambda: screens(conn, d)),
     ]
     out: list[Observation] = []
     for name, fn in parts:
