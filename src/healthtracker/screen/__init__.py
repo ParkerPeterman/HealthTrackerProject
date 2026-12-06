@@ -11,7 +11,8 @@ step). Screen data reaches the LLM only as the briefing's aggregated observation
 
 SCREEN_TABLES = ("core.device", "core.screen_session", "core.presence_span", "core.notification_event",
                  "core.unlock_event", "core.device_heartbeat", "core.device_gap", "knowledge.app_category",
-                 "analytics.screen_daily", "analytics.screen_15min", "analytics.notification_stress_effect")
+                 "analytics.screen_daily", "analytics.screen_15min", "analytics.notification_stress_effect",
+                 "analytics.screen_advice")
 
 CATEGORIES = ("messaging_people", "social", "video", "games", "browser", "work", "email", "music", "news",
               "shopping", "health", "navigation", "reading", "system", "other")

@@ -152,10 +152,19 @@ def screen_effects(conn, start: date, end: date) -> dict:
     return {"n_compared": len(rows), "disagree": found}
 
 
-COMPARISONS = {"briefing": briefing, "screen_effects": screen_effects, "hrv_status": hrv_status, "illness": illness, "daily_adjust": daily_adjust, "readiness": readiness,
+def screen_advice(conn, start: date, end: date) -> dict:
+    """I8: suggestions the ranking would make (hidden until switched on)."""
+    rows = fetch_all(conn, """SELECT id, kind, step, text FROM analytics.screen_advice
+                              WHERE computed_on = (SELECT max(computed_on) FROM analytics.screen_advice
+                                                   WHERE computed_on <= %s) ORDER BY rank""", (end,))
+    return {"n_compared": len(rows), "disagree": [dict(r) for r in rows]}
+
+
+COMPARISONS = {"briefing": briefing, "screen_effects": screen_effects, "screen_advice": screen_advice, "hrv_status": hrv_status, "illness": illness, "daily_adjust": daily_adjust, "readiness": readiness,
                "readiness_v2": readiness_v2, "effects": effects, "promotion": promotion}
 WORDS = {"briefing": "briefing sections that fell back to the template (the guard or the LLM failed)",
          "screen_effects": "apps or channels where stress moved after notifications or opens (hidden until switched on)",
+         "screen_advice": "notification or late-phone suggestions the ranking would make (hidden until switched on)",
          "hrv_status": "days the HRV band and the old z-score disagreed",
          "illness": "days only one of the illness checks fired",
          "daily_adjust": "planned hard days the daily adjustment would have changed",

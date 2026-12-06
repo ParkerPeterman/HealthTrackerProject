@@ -277,6 +277,23 @@ def advice(conn: psycopg.Connection = Depends(get_conn)) -> dict:
     return to_jsonable({"candidates": visible_candidates(conn)})
 
 
+@router.post("/advice/{candidate_id}/start")
+def start_advice(candidate_id: str, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Start a suggestion's block experiment (only once COMP_SCREEN_ADVICE is live)."""
+    from fastapi import HTTPException
+
+    from healthtracker.components import component_status, is_live
+    from healthtracker.screen.advice import start_experiment
+
+    if not is_live(component_status(conn), "COMP_SCREEN_ADVICE"):
+        raise HTTPException(409, "screen suggestions are still in testing (COMP_SCREEN_ADVICE)")
+    try:
+        exp_id = start_experiment(conn, candidate_id, local_date(conn))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"experiment_id": exp_id}
+
+
 @router.get("/experiments")
 def screen_experiments(conn: psycopg.Connection = Depends(get_conn)) -> dict:
     rows = fetch_all(conn, """SELECT id, coalesce(protocol->>'name', design) AS name, status, start_date, end_date,
