@@ -243,6 +243,16 @@ def _clip(x: list[Interval], a: float, b: float) -> list[Interval]:
     return intersect(x, [(a, b)])
 
 
+def blocks_of(x: list[Interval], max_break_s: float = 60) -> list[Interval]:
+    out: list[list[float]] = []
+    for a, b in norm(x):
+        if out and a - out[-1][1] <= max_break_s:
+            out[-1][1] = b
+        else:
+            out.append([a, b])
+    return [(a, b) for a, b in out]
+
+
 def longest_block(x: list[Interval], max_break_s: float = 60) -> float:
     best, cur_a, cur_b = 0.0, None, None
     for a, b in norm(x):
@@ -303,7 +313,7 @@ def base_row(d: date, device_id: int, covered: list[Interval], complete: bool) -
             "notifications", "notification_taps", "notification_tap_rate", "notification_wakes",
             "app_switches_per_hour", "phone_while_desktop_min", "longest_work_block_min", "gaming_after_22_min",
             "sitting_blocks", "pre_sleep_60_min", "after_bedtime_min", "night_pickups", "first_pickup_after_wake_min",
-            "charger_night_share")
+            "charger_night_share", "work_blocks", "first_hour_phone_min")
     return {"date": d, "device_id": device_id, "covered_min": int(round(total(covered) / 60)), "complete": complete,
             **dict.fromkeys(keys)}
 
@@ -342,7 +352,8 @@ def night(x: DeviceTime, sleep: dict | None, p: dict, d: date, tz: ZoneInfo) -> 
     return {"pre_sleep_60_min": _min(_clip(x.active, s0 - 3600, s0)),
             "after_bedtime_min": _min(_clip(x.active, bed, s0)) if s0 > bed else 0.0,
             "night_pickups": sum(1 for t in x.screen_on if s0 <= t < s1),
-            "first_pickup_after_wake_min": round((first - s1) / 60, 1) if first and first - s1 < 6 * 3600 else None}
+            "first_pickup_after_wake_min": round((first - s1) / 60, 1) if first and first - s1 < 6 * 3600 else None,
+            "first_hour_phone_min": _min(_clip(x.active, s1, s1 + 3600))}
 
 
 def all_devices(devs, day, notifs, union_active, comp_active, both, steps, t0) -> dict:
@@ -382,6 +393,7 @@ def all_devices(devs, day, notifs, union_active, comp_active, both, steps, t0) -
             "notification_wakes": sum(1 for r in notifs if r["woke_screen"]),
             "app_switches_per_hour": round(switches / hours, 1) if hours >= 0.25 else None,
             "phone_while_desktop_min": _min(both), "longest_work_block_min": longest_block(work),
+            "work_blocks": Jsonb([[round((a - t0) / 60), round((b - a) / 60)] for a, b in blocks_of(work) if b - a >= 1500]),
             "gaming_after_22_min": _min(_clip(games, *evening)), "sitting_blocks": blocks}
 
 

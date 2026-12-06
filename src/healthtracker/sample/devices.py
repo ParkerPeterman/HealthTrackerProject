@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime, timedelta
 import numpy as np
 import psycopg
 
-from healthtracker.db import fetch_all, insert, upsert
+from healthtracker.db import execute, fetch_all, insert, upsert
 from healthtracker.ingest.raw import store_raw
 from healthtracker.sample.generator import TZ, local
 from healthtracker.screen.categories import load_map, resolve
@@ -271,10 +271,13 @@ def generate_devices(conn: psycopg.Connection, start: date, end: date, seed: int
     d = start
     while d <= end:
         today, tonight = sleeps.get(d), sleeps.get(d + timedelta(days=1))
-        if today and tonight:
-            g.phone_day(phone, d, today[1], tonight[0], busy)
+        if today:  # the last day has no night yet: it runs to the evening
+            g.phone_day(phone, d, today[1], tonight[0] if tonight else local(d, 22.5), busy)
         if d >= start + timedelta(days=10):
             g.desktop_day(desk, d, busy)
         d += timedelta(days=1)
     n = g.write() + g.plant_sleep(sleeps)
+    last = datetime.combine(end, datetime.min.time(), TZ) + timedelta(hours=23, minutes=45)
+    for dev, seq in ((phone, len(g.rows["unlock_event"])), (desk, len(g.rows["screen_session"]))):
+        execute(conn, "UPDATE core.device SET last_seen = %s, last_seq = %s WHERE id = %s", (last, seq, dev))
     return n, g.bumps

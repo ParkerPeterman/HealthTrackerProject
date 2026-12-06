@@ -4,6 +4,7 @@ import { Icon } from "./components/ui";
 import Body from "./pages/Body";
 import Food from "./pages/Food";
 import More from "./pages/More";
+import Screens from "./pages/Screens";
 import Settings from "./pages/Settings";
 import Today from "./pages/Today";
 import Train from "./pages/Train";
@@ -39,6 +40,7 @@ export default function App() {
           <Route path="/more/coach" element={<Coach />} />
           <Route path="/more/goals" element={<Goals />} />
           <Route path="/more/settings" element={<Settings />} />
+          <Route path="/more/screens" element={<Screens />} />
           <Route path="*" element={<Today />} />
         </Routes>
       </main>

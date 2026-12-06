@@ -40,6 +40,13 @@ export default function More() {
           {pending > 0 && <span className="badge game">{pending}</span>}
           <Icon name="chevron" size={18} />
         </Link>
+        <Link to="/more/screens" className="list-row button" style={{ textDecoration: "none", color: "inherit" }}>
+          <div className="grow">
+            <div className="title">Screens</div>
+            <div className="meta">Screen time across your devices, notifications, sleep boundary, focus</div>
+          </div>
+          <Icon name="chevron" size={18} />
+        </Link>
         <Link to="/more/settings" className="list-row button" style={{ textDecoration: "none", color: "inherit" }}>
           <div className="grow">
             <div className="title">Settings</div>

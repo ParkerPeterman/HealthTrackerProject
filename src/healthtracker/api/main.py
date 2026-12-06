@@ -19,6 +19,7 @@ from healthtracker.api.routes import (
     goals,
     medication,
     perftests,
+    screens,
     settings,
     training,
     water,
@@ -38,7 +39,7 @@ app.add_middleware(CORSMiddleware, allow_origins=list(app_support.APP_ORIGINS), 
                    allow_headers=["Authorization", "Content-Type", "X-App-Version"],
                    expose_headers=["X-API-Version", "X-Min-App-Version"])
 for r in (app_support.router, settings.router, goals.router, food.router, water.router, training.router, perftests.router,
-          body.router, coach.router, medication.router, devices.router):
+          body.router, coach.router, medication.router, devices.router, screens.router):
     app.include_router(r)
 
 
