@@ -67,7 +67,11 @@ with left:
         meta = []
         if r["llm_model"]:
             meta.append(f"phrased by {r['llm_model']}")
-        if r["output_check"] == "failed_fallback_used":
+        sections = ((r.get("llm_check") or {}).get("sections") or {}) if isinstance(r.get("llm_check"), dict) else {}
+        fallback = [k for k, v in sections.items() if v.get("source") == "template_fallback"]
+        if r["output_check"] == "failed_fallback_used" and sections and len(fallback) < len(sections):
+            meta.append(f"template for {', '.join(fallback)} (the LLM's wording failed its check)")
+        elif r["output_check"] == "failed_fallback_used":
             meta.append("LLM output failed its check; template used")
         elif r["output_check"] is None:
             meta.append("template")
