@@ -18,7 +18,15 @@ EVENING = {"last_caffeine_hour", "caffeine_mg", "caffeine_hours_before_bed", "al
            "bedtime_hour", "water_late_ml"}
 LOAD = {"had_game", "session_load", "load_internal", "training_min", "load_week_change_pct", "acwr", "load_z_28d"}
 SLEEP_EXPOSURES = {"sleep_total_min", "sleep_score", "sleep_midpoint_min"}
+SCREEN_NIGHT = {"scr_after_bedtime_min", "scr_pre_sleep_60_min", "scr_night_pickups", "scr_gaming_after_22_min",
+                "scr_video_min"}
+SCREEN_DAY = {"scr_notifications", "scr_notification_wakes", "scr_pickups", "scr_app_switches_per_hour", "scr_social_min"}
+SCREEN_OUT = {"scr_app_switches_per_hour", "scr_social_min", "scr_video_min"}
 FAMILIES = (
+    # I6 (B5): screen exposures pool with each other, not with the evening behaviours
+    ("screen->sleep", SCREEN_NIGHT, {"sleep_score", "sleep_total_min", "sleep_midpoint_min", "hrv", "resting_hr", "sri_7d"}),
+    ("screen->day", SCREEN_DAY, {"avg_stress", "mood", "energy"}),
+    ("state->screen", SLEEP_EXPOSURES | LOAD | {"hrv_z_30d"}, SCREEN_OUT),
     ("evening->sleep", EVENING, {"sleep_score", "sleep_total_min", "sleep_midpoint_min", "sleep_quality"}),
     ("evening->overnight", EVENING, {"hrv", "resting_hr"}),
     ("load->recovery", LOAD, {"hrv", "resting_hr", "soreness", "energy"}),
