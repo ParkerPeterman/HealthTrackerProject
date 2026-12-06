@@ -32,8 +32,28 @@ def _recommendation(conn: psycopg.Connection, rec: dict | None) -> dict | None:
                                         JOIN analytics.rule r USING (rule_id)
                                         WHERE a.recommendation_id = %s AND a.visible ORDER BY a.id""", (rec["id"],))
     rec["flags"] = [f for f in (rec.get("decisions") or {}).get("fired", []) if f.get("visible")]
+    rec["briefing"] = briefing_sections(conn, rec["id"])
     rec.pop("input_snapshot", None)
     return rec
+
+
+def briefing_sections(conn: psycopg.Connection, rec_id: int) -> list[dict]:
+    """K3: the shown briefing sections, each sentence with the observations and actions behind it."""
+    from healthtracker.recommend.observations import SECTION_TITLES
+
+    rows = fetch_all(conn, """SELECT section, sentences, observations, actions, source, guard
+                              FROM analytics.briefing_section WHERE recommendation_id = %s AND shown
+                              ORDER BY position""", (rec_id,))
+    out = []
+    for r in rows:
+        items = {o["id"]: {"id": o["id"], "kind": "observation", "text": o["text"], "values": o.get("values") or {}}
+                 for o in r["observations"]}
+        items.update({a["id"]: {"id": a["id"], "kind": "action", "text": a["text"], "values": {}} for a in r["actions"]})
+        out.append({"section": r["section"], "title": SECTION_TITLES.get(r["section"], r["section"]),
+                    "source": r["source"],
+                    "sentences": [{"text": s["text"], "basis": [items[x] for x in s.get("refs", []) if x in items]}
+                                  for s in r["sentences"]]})
+    return out
 
 
 @router.get("/today")

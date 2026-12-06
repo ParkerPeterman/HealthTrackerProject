@@ -16,6 +16,7 @@ import psycopg
 from healthtracker.config import get_settings
 from healthtracker.db import execute, fetch_all, fetch_one
 from healthtracker.jsonutil import to_jsonable
+from healthtracker.llm.briefing import build_briefing, render_briefing
 from healthtracker.llm.client import LLMUnavailable, chat_json
 from healthtracker.llm.guard import check_output
 from healthtracker.profile import load_profile
@@ -160,6 +161,22 @@ def phrase(conn: psycopg.Connection, d: date, use_llm: bool | None = None) -> st
     display = Display(load_profile(conn).display_units)
     payloads = build_payloads(rec, actions, display)
 
+    briefing = detailed_briefing(conn, rec, actions, display, use_llm)
+    if briefing and briefing["shown"]:
+        sections_k = briefing["sections"]
+        modes = {k: v["source"] for k, v in sections_k.items()}
+        check_k = {"mode": "sections", "sections": {k: {"source": v["source"], "guard": v["guard"]}
+                                                     for k, v in sections_k.items()}}
+        output_check = (None if not use_llm else
+                        "failed_fallback_used" if "template_fallback" in modes.values() else "passed")
+        text = render_briefing(sections_k)
+        execute(conn,
+                """UPDATE analytics.recommendation SET rendered_text = %s, llm_model = %s,
+                   prompt_version = %s, output_check = %s, llm_check = %s WHERE id = %s""",
+                (text, s.llm_model if use_llm else None, f"{s.prompt_version}-k2", output_check,
+                 json.dumps(to_jsonable(check_k)), rec["id"]))
+        return text
+
     check: dict = {"mode": "template", "groups": {}}
     sections = template_sections(payloads)
     output_check, model = None, None
@@ -185,6 +202,31 @@ def phrase(conn: psycopg.Connection, d: date, use_llm: bool | None = None) -> st
                prompt_version = %s, output_check = %s, llm_check = %s WHERE id = %s""",
             (text, model, s.prompt_version, output_check, json.dumps(to_jsonable(check)), rec["id"]))
     return text
+
+
+def detailed_briefing(conn: psycopg.Connection, rec: dict, actions: list[dict], display: Display,
+                      use_llm: bool) -> dict | None:
+    """K1-K3: observations and per-section text. Shown (and phrased by the LLM) only when
+    ANALYSIS_BRIEFING.detailed is 1 and COMP_BRIEFING is live; otherwise the sections are built
+    from templates in shadow, beside the brief message. Fails soft: None keeps the brief message."""
+    from healthtracker.components import component_status, is_live
+    from healthtracker.recommend.observations import briefing_params, build_observations
+
+    try:
+        with conn.transaction():
+            params = briefing_params(conn)
+            if params["detailed"] < 0.5:
+                return None
+            live = is_live(component_status(conn), "COMP_BRIEFING")
+            decisions = rec.get("decisions") or {}
+            obs = build_observations(conn, rec["date"], rec.get("input_snapshot") or {}, display,
+                                     decisions.get("history_days") or 0, params)
+            domains = {f["rule_id"]: f["domain"] for f in decisions.get("fired", [])}
+            sections = build_briefing(conn, rec, obs, actions, domains, use_llm=bool(use_llm and live), shown=live)
+    except Exception:  # noqa: BLE001 - the brief message still goes out
+        log.exception("detailed briefing failed for %s", rec.get("date"))
+        return None
+    return {"shown": live, "sections": sections}
 
 
 def _phrase_group(payload: dict, actions: list[dict], attempts: int = 2) -> dict:

@@ -40,6 +40,7 @@ SCHEDULE: dict[str, tuple[str, str | int | None, str]] = {
     "COMP_SLEEP_REGULARITY": ("phase", "base", "E1, live from the start"),
     "COMP_MED_DISPLAY": ("phase", "base", "H4 adherence display, live from the start"),
     "COMP_MED_SAFETY": ("phase", "base", "H4 safety messages, live from the start"),
+    "COMP_BRIEFING": ("phase", "base", "K detailed briefing, live from the start (describes only)"),
     "COMP_HRV_BANDS": ("base_plus", 22, "A2 bands, about Dec 1"),
     "COMP_SLEEP_DRIVERS": ("base_plus", 22, "E3, about Dec 1"),
     "COMP_MED_READINESS": ("base_plus", 22, "H4 readiness, about Dec 1 after two weeks in shadow"),

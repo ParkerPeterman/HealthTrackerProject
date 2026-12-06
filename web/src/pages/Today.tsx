@@ -1,8 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
-  api, type DayTags, type FoodDay, type GoalSummary, type Journal, type Planned, type ShoulderState, type TagCode,
+  api, type BriefingBasis, type BriefingSection, type DayTags, type FoodDay, type GoalSummary, type Journal, type Planned, type ShoulderState, type TagCode,
   type Today as TodayData,
 } from "../api";
 import {
@@ -115,11 +115,13 @@ export default function Today() {
           </span>
           {rec && (
             <span className="tiny muted">
-              {rec.llm_model && rec.output_check === "passed" ? `Worded by ${rec.llm_model}` : "Plain template"}
+              {rec.llm_model && rec.output_check === "passed" ? `Worded by ${rec.llm_model}`
+                : rec.llm_model && rec.briefing?.some((b) => b.source === "llm") ? `Partly worded by ${rec.llm_model}`
+                : "Plain template"}
             </span>
           )}
         </div>
-        {rec?.rendered_text ? <CoachText text={rec.rendered_text} /> : (
+        {rec?.briefing?.length ? <Briefing sections={rec.briefing} /> : rec?.rendered_text ? <CoachText text={rec.rendered_text} /> : (
           <p style={{ margin: 0 }}>No coaching yet today. It's built each morning after your watch syncs. Tap refresh after syncing.</p>
         )}
         <MedicationLines date={data.date} />
@@ -207,6 +209,60 @@ export default function Today() {
 }
 
 /** A ring whose fill is where today sits in your own range: -2 SD empty, +2 SD full (inverted for resting HR). */
+/** K3: the detailed briefing. Tap a sentence to see the observations and actions behind it. */
+function Briefing({ sections }: { sections: BriefingSection[] }) {
+  const [open, setOpen] = useState<string | null>(null);
+  return (
+    <div className="coach-text briefing">
+      {sections.map((s) => {
+        const shown = s.sentences.findIndex((_, i) => open === `${s.section}-${i}`);
+        return (
+          <div key={s.section}>
+            <strong>{s.title}</strong>
+            <p>
+              {s.sentences.map((x, i) => {
+                const key = `${s.section}-${i}`;
+                const advice = x.basis.some((b) => b.kind === "action");
+                return (
+                  <Fragment key={key}>
+                    <button type="button" className={`sentence${advice ? " advice" : ""}${open === key ? " open" : ""}`}
+                            aria-expanded={open === key} onClick={() => setOpen(open === key ? null : key)}>
+                      {x.text}
+                    </button>{" "}
+                  </Fragment>
+                );
+              })}
+            </p>
+            {shown >= 0 && <Basis items={s.sentences[shown].basis} />}
+          </div>
+        );
+      })}
+      <p className="tiny muted hint">Tap a sentence to see the numbers behind it.</p>
+    </div>
+  );
+}
+
+function Basis({ items }: { items: BriefingBasis[] }) {
+  const scalar = (v: unknown) => typeof v === "number" || typeof v === "string" || typeof v === "boolean";
+  return (
+    <div className="basis" role="region" aria-label="What this sentence is based on">
+      {items.map((b) => (
+        <div key={b.id}>
+          <span className="eyebrow">{b.kind === "action" ? "Action (code-made)" : "Observation"}</span>
+          <div>{b.text}</div>
+          {Object.entries(b.values).some(([, v]) => scalar(v)) && (
+            <div className="vals">
+              {Object.entries(b.values).filter(([, v]) => scalar(v) && v !== "").map(([k, v]) => (
+                <span key={k}>{k.replace(/_/g, " ")} <b>{String(v)}</b></span>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function BaselineRing({ name, hue, value, unit, z, invert }: {
   name: string; hue: string; value: number | undefined; unit: string; z: number | undefined; invert?: boolean;
 }) {

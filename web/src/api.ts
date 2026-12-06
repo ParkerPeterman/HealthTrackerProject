@@ -297,6 +297,22 @@ export interface Recommendation {
   llm_model: string | null;
   actions: Action[];
   flags: Flag[];
+  briefing?: BriefingSection[];
+}
+
+/** K3: one briefing section; each sentence carries the observations and actions it cites. */
+export interface BriefingSection {
+  section: "recovery" | "training" | "nutrition" | "outlook";
+  title: string;
+  source: "llm" | "template" | "template_fallback";
+  sentences: { text: string; basis: BriefingBasis[] }[];
+}
+
+export interface BriefingBasis {
+  id: string;
+  kind: "observation" | "action";
+  text: string;
+  values: Record<string, unknown>;
 }
 
 export interface Today {

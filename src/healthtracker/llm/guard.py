@@ -131,3 +131,114 @@ def check_output(output: dict, payload: dict, actions: list[dict]) -> CheckResul
     if len(summary) > MAX_SUMMARY:
         problems.append("summary too long")
     return CheckResult(not problems, problems)
+
+
+# ------------------------------------------------------------------ K2: sectioned briefing
+MAX_SENTENCE = 400
+# Advice beyond the brief summary's list: briefing sentences are longer and drift into coaching.
+SECTION_ADVICE = re.compile(
+    ADVICE.pattern[:-3] + r"|keep|maintain|focus on|make|ensure|prioriti[sz]e|remember|be sure|you need|"
+    r"it'?s important|plan to|stick to|listen to|take it easy|ease off|back off)\b", re.IGNORECASE)
+# Interpretation the input never makes: causes, guesses, and judgments about what a number means.
+INTERPRET = re.compile(
+    r"\b(indicat\w*|suggest\w*|may|might|could|possibl\w*|potential\w*|probabl\w*|impact\w*|affect\w*|"
+    r"due to|because|caus\w*|sign of|signs of|means|meaning|helps?|showing|shows|reflect\w*|"
+    r"(?:a )?result of|leads? to|contribut\w*|good|great|excellent|poor|bad|concerning|healthy)\b",
+    re.IGNORECASE)
+
+
+def confidence_words(text: str) -> list[str]:
+    """The confidence phrases in a text, longest first ("very likely" is not also "likely")."""
+    low, found = text.lower(), []
+    for w in sorted(WORDS, key=len, reverse=True):
+        pat = rf"\b{re.escape(w)}\b"
+        found += [w] * len(re.findall(pat, low))
+        low = re.sub(pat, " ", low)
+    return found
+
+
+def _given(items: list[dict]) -> str:
+    return json.dumps(items, ensure_ascii=False)
+
+
+def check_section(output: dict, payload: dict, actions: list[dict]) -> CheckResult:
+    """One briefing section: {"sentences": [{"text", "refs"}]}.
+
+    Every sentence cites at least one observation or action from the input, uses only numbers
+    found in what it cites, and gives advice only when it cites an action (an advice word copied
+    from a cited observation, e.g. a session's purpose, is quoting code and allowed). Every action
+    is cited at least once, with its target number kept. The existing bans and confidence-word
+    rules apply to each sentence against what it cites.
+    """
+    if not isinstance(output, dict) or not isinstance(output.get("sentences"), list):
+        return CheckResult(False, ["output does not match schema"])
+    sentences = output["sentences"]
+    items = {o["id"]: o for o in payload.get("observations", [])}
+    items.update({a["id"]: a for a in payload.get("actions", [])})
+    action_refs = {a["id"] for a in payload.get("actions", [])}
+    by_ref = {f"act_{a['id']}": a for a in actions}
+    problems: list[str] = []
+    if not sentences:
+        return CheckResult(False, ["no sentences"])
+    if len(sentences) > len(items) + 2:
+        problems.append("more sentences than the input supports")
+    cited_actions: dict[str, list[str]] = {}
+    for k, s in enumerate(sentences, 1):
+        if not isinstance(s, dict):
+            problems.append(f"sentence {k} is not an object")
+            continue
+        text, refs = str(s.get("text") or ""), s.get("refs")
+        if not text.strip():
+            problems.append(f"sentence {k} is empty")
+            continue
+        if not isinstance(refs, list) or not refs:
+            problems.append(f"sentence {k} cites nothing")
+            continue
+        bad = [r for r in refs if r not in items]
+        if bad:
+            problems.append(f"sentence {k} cites unknown ids {bad}")
+        cited = [items[r] for r in refs if r in items]
+        if not cited:
+            continue
+        given = _given(cited)
+        stray = sorted(numbers_in(text) - allowed_numbers({"cited": cited}))
+        if stray:
+            problems.append(f"sentence {k} uses numbers not in what it cites: {stray}")
+        if len(text) > MAX_SENTENCE:
+            problems.append(f"sentence {k} too long")
+        quoted_advice = {m.lower() for m in SECTION_ADVICE.findall(given)}
+        if not any(r in action_refs for r in refs):
+            advice = [m for m in SECTION_ADVICE.findall(text) if m.lower() not in quoted_advice]
+            if advice:
+                problems.append(f"sentence {k} gives advice ('{advice[0]}') without citing an action")
+        quoted = {m.lower() for m in INTERPRET.findall(given)}
+        guess = [m for m in INTERPRET.findall(text) if m.lower() not in quoted]
+        if guess:
+            problems.append(f"sentence {k} interprets ('{guess[0]}'); describe only what the input says")
+        for r in refs:
+            if r in action_refs:
+                cited_actions.setdefault(r, []).append(text)
+        low, given_low = text.lower(), given.lower()
+        for w in OVERCLAIM:
+            if re.search(rf"\b{re.escape(w)}\b", low):
+                problems.append(f"sentence {k} claims more certainty than any record ('{w}')")
+        have = set(confidence_words(given_low))
+        used = confidence_words(low)
+        for w in used:
+            if w not in have:
+                problems.append(f"sentence {k}: confidence word '{w}' isn't in what it cites")
+        for c in {str((o.get("values") or {}).get("confidence") or "").lower() for o in cited} - {""}:
+            if c not in used:
+                problems.append(f"sentence {k} drops the finding's confidence word '{c}'")
+        if m := BANNED.search(text):
+            problems.append(f"sentence {k} mentions '{m.group(0)}', which only code-made templates may cover")
+    for ref in sorted(action_refs):
+        texts = cited_actions.get(ref)
+        if not texts:
+            problems.append(f"action {ref} is not cited")
+            continue
+        need = target_tokens(by_ref[ref]) if ref in by_ref else set()
+        have = set().union(*(numbers_in(t) for t in texts))
+        if need - have:
+            problems.append(f"action {ref} lost its target {sorted(need - have)}")
+    return CheckResult(not problems, problems)

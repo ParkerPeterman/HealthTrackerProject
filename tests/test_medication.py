@@ -100,7 +100,8 @@ def test_demo_adherence_features_and_messages(seeded, conn):
 
 @pytest.mark.db
 def test_the_llm_never_sees_medication(tx, monkeypatch):
-    from healthtracker.db import fetch_one
+    from healthtracker.db import execute, fetch_all, fetch_one
+    from healthtracker.llm import briefing as briefing_mod
     from healthtracker.llm import phrase as phrase_mod
 
     conn = tx
@@ -110,14 +111,21 @@ def test_the_llm_never_sees_medication(tx, monkeypatch):
     def fake_chat(system, user, schema, temperature=0.2):
         sent.append(user)  # the data sent; the fixed instructions name what never to mention
         payload = json.loads(user)
+        if "section" in payload:  # K2: one briefing section
+            return {"sentences": briefing_mod.template_sentences(payload)}
         return {"summary": "Status as given.",
                 "items": [{"action_id": a["id"], "message": a["text"]} for a in payload["actions"]]}
 
     monkeypatch.setattr(phrase_mod, "chat_json", fake_chat)
-    phrase_mod.phrase(conn, day, use_llm=True)
-    assert sent, "the LLM was called"
+    monkeypatch.setattr(briefing_mod, "chat_json", fake_chat)
+    phrase_mod.phrase(conn, day, use_llm=True)  # the detailed briefing (COMP_BRIEFING is live)
+    execute(conn, "UPDATE analytics.rule_parameter SET value = 0 WHERE rule_id = 'ANALYSIS_BRIEFING' AND name = 'detailed'")
+    phrase_mod.phrase(conn, day, use_llm=True)  # and the brief message
+    assert any('"section"' in s for s in sent) and any('"summary"' not in s and '"section"' not in s for s in sent)
     rec = fetch_one(conn, "SELECT * FROM analytics.recommendation WHERE date = %s AND kind = 'daily'", (day,))
-    for text in [*sent, json.dumps(rec["input_snapshot"]), rec["rendered_text"] or ""]:
+    stored = fetch_all(conn, "SELECT observations, sentences FROM analytics.briefing_section WHERE recommendation_id = %s",
+                       (rec["id"],))
+    for text in [*sent, json.dumps(rec["input_snapshot"]), rec["rendered_text"] or "", json.dumps(stored, default=str)]:
         low = text.lower()
         assert "demozine" not in low and "medication" not in low and "adherence" not in low
         assert "consecutive_missed" not in low and "dose_" not in low and "prescriber" not in low

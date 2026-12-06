@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from healthtracker.planning.ramp import CHANNELS, ramp_cap
-from healthtracker.rules.base import Action, RuleContext, RuleResult, rule
+from healthtracker.rules.base import Action, Margin, RuleContext, RuleResult, rule
 from healthtracker.units import fmt_hour
 
 LOWER_BODY = {"quads", "hamstrings", "glutes", "calves", "adductors"}
@@ -57,8 +57,9 @@ def nutr_protein_low(ctx: RuleContext, p: dict) -> RuleResult:
         return RuleResult(False, status="no_data", details={"reason": "food log incomplete"})
     per_kg, target = float(y["protein_g_per_kg"]), float(p["min_g_per_kg"])
     details = {"protein_g": y.get("protein_g"), "protein_g_per_kg": per_kg, "min_g_per_kg": target}
+    margins = [Margin("protein yesterday", per_kg, "<", target, "g/kg")]
     if per_kg >= target:
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     weight = ctx.today.get("weight_kg_smoothed") or y.get("weight_kg_smoothed") or y.get("weight_kg")
     grams = int(math.ceil(target * float(weight) / 5.0) * 5) if weight else None
     details["target_g_today"] = grams
@@ -68,7 +69,7 @@ def nutr_protein_low(ctx: RuleContext, p: dict) -> RuleResult:
             f"Eat at least {grams} g of protein today (yesterday: {y['protein_g']:.0f} g, "
             f"{per_kg:.1f} g/kg on a training day; target {target:.1f} g/kg)",
             "protein_g", ">=", grams, ctx.date))
-    return RuleResult(True, 2, details, actions)
+    return RuleResult(True, 2, details, actions, margins=margins)
 
 
 @rule("NUTR_CALORIE_DRIFT", outcome="energy@1")
@@ -87,8 +88,10 @@ def nutr_calorie_drift(ctx: RuleContext, p: dict) -> RuleResult:
     pct = (avg - goal) / goal * 100
     details = {"avg_kcal_7d": round(avg), "goal_kcal": round(goal), "pct_from_goal": round(pct, 1),
                "logged_days": len(logged)}
+    margins = [Margin("7-day calories away from goal", abs(pct), ">", p["max_pct_from_goal"], "%",
+                      p["max_pct_from_goal"])]
     if abs(pct) <= p["max_pct_from_goal"]:
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     lo = round((lo_t if lo_t is not None else goal * 0.95) / 50) * 50
     hi = round((hi_t if hi_t is not None else goal * 1.05) / 50) * 50
     direction = "below" if pct < 0 else "above"
@@ -97,7 +100,7 @@ def nutr_calorie_drift(ctx: RuleContext, p: dict) -> RuleResult:
         f"{abs(round(pct))}% {direction} your goal of {round(goal)}",
         "kcal", "between", lo, ctx.date, target_value_high=hi)
     severity = 2 if abs(pct) > 2 * p["max_pct_from_goal"] else 1
-    return RuleResult(True, severity, details, [action])
+    return RuleResult(True, severity, details, [action], margins=margins)
 
 
 NUTRIENT_LABELS = {
@@ -195,14 +198,28 @@ def train_load_ramp(ctx: RuleContext, p: dict) -> RuleResult:
     pct = (this_week - prior_avg) / prior_avg * 100
     details = {"load_7d": round(this_week), "prior_weekly_avg": round(prior_avg), "pct_increase": round(pct, 1),
                "max_weekly_increase_pct": p["max_weekly_increase_pct"]}
+    margins = [Margin("7-day load vs the 3-week average", pct, ">", p["max_weekly_increase_pct"], "%",
+                      p["max_weekly_increase_pct"])]
     if pct <= p["max_weekly_increase_pct"]:
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     cap = round(prior_avg * (1 + p["max_weekly_increase_pct"] / 100))
     action = Action(
         f"Hold your load steady: keep the rolling 7-day load at or under {cap} "
         f"(now {round(this_week)}, up {round(pct)}% on your 3-week average of {round(prior_avg)})",
         "acute_load_7d", "<=", cap, ctx.date + timedelta(days=3))
-    return RuleResult(True, 2, details, [action])
+    return RuleResult(True, 2, details, [action], margins=margins)
+
+
+RAMP_LABEL = {"run": "running load", "sprint": "sprint metres", "plyo": "jump contacts"}
+
+
+def _ramp_margin(details: dict) -> list[Margin]:
+    if details.get("status") == "no_data" or not details.get("cap"):
+        return []
+    unit = "" if details["channel"] == "run" else {"sprint": "m", "plyo": "contacts"}[details["channel"]]
+    # Scale half the cap: with near_frac 0.2, "near" is within 10% of the cap.
+    return [Margin(f"{RAMP_LABEL[details['channel']]} this week", details["this_week"], ">", details["cap"], unit,
+                   details["cap"] / 2)]
 
 
 def _ramp(ctx: RuleContext, p: dict, channel: str) -> tuple[dict, Action | None]:
@@ -216,7 +233,7 @@ def _ramp(ctx: RuleContext, p: dict, channel: str) -> tuple[dict, Action | None]
                "max_increase_pct": p[pct_name], "allowance": p[allow_name]}
     if now <= cap:
         return details, None
-    label = {"run": "running load", "sprint": "sprint metres", "plyo": "jump contacts"}[channel]
+    label = RAMP_LABEL[channel]
     return details, Action(
         f"Hold {label} at or under {cap} {'' if channel == 'run' else unit + ' '}for the rolling week "
         f"(last 7 days {round(now)}, the week before {round(prev)})".replace("  ", " "),
@@ -229,7 +246,8 @@ def train_run_ramp(ctx: RuleContext, p: dict) -> RuleResult:
     details, action = _ramp(ctx, p, "run")
     if details.get("status") == "no_data":
         return RuleResult(False, status="no_data", details=details)
-    return RuleResult(bool(action), 2 if action else None, details, [action] if action else [])
+    return RuleResult(bool(action), 2 if action else None, details, [action] if action else [],
+                      margins=_ramp_margin(details))
 
 
 @rule("TRAIN_CHANNEL_RAMP", outcome="soreness@1")
@@ -243,7 +261,9 @@ def train_channel_ramp(ctx: RuleContext, p: dict) -> RuleResult:
             actions.append(action)
     if all(d.get("status") == "no_data" for d in out.values()):
         return RuleResult(False, status="no_data", details=out)
-    return RuleResult(bool(actions), 2 if actions else None, out, actions)
+    # Either channel fires the rule on its own, so a near miss is the nearer channel alone.
+    near = sorted((m for d in out.values() for m in _ramp_margin(d)), key=lambda m: m.distance / m.scale)
+    return RuleResult(bool(actions), 2 if actions else None, out, actions, margins=near[:1])
 
 
 @rule("TRAIN_INTENSITY_MIX", outcome="hrv_z_30d@1")
@@ -255,8 +275,10 @@ def train_intensity_mix(ctx: RuleContext, p: dict) -> RuleResult:
         return RuleResult(False, status="no_data", details={"zone_min_14d": total})
     details = {"zone_min_14d": round(total), "easy_pct_14d": easy, "mid_pct_14d": mid,
                "easy_target_pct": p["easy_target_pct"], "easy_target_hi_pct": p["easy_target_hi_pct"]}
+    margins = [Margin("easy share of the last 14 days", easy, "<", p["easy_target_pct"] - 5, "%", 10),
+               Margin("moderately hard share of the last 14 days", mid, ">=", p["moderate_flag_pct"], "%", 10)]
     if easy >= p["easy_target_pct"] - 5 or mid < p["moderate_flag_pct"]:
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     if ctx.fired_within("TRAIN_INTENSITY_MIX", 7):
         return RuleResult(False, details={**details, "suppressed": "fired in the last 7 days"})
     action = Action(
@@ -396,14 +418,16 @@ def recov_high_load_low_hrv(ctx: RuleContext, p: dict) -> RuleResult:
     details = {"load_z_yesterday": load_z, "hrv_z_today": hrv_z, "hrv_today": t.get("hrv"),
                "hrv_30d_avg": t.get("hrv_30d_avg"), "session_load_yesterday": y.get("session_load"),
                "load_z_threshold": p["load_z_threshold"], "hrv_z_threshold": p["hrv_z_threshold"]}
+    margins = [Margin("yesterday's load vs usual", load_z, ">=", p["load_z_threshold"], "SD"),
+               Margin("HRV vs 30-day baseline", hrv_z, "<=", p["hrv_z_threshold"], "SD")]
     if not (load_z >= p["load_z_threshold"] and hrv_z <= p["hrv_z_threshold"]):
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     cap = int(p.get("easy_max_rpe", 4))
     action = Action(
         f"Make today a recovery day (RPE {cap} or less): HRV {t['hrv']:.0f} ms is {abs(hrv_z):.1f} SD "
         f"below your 30-day baseline after a high-load day",
         "max_session_rpe", "<=", cap, ctx.date)
-    return RuleResult(True, 2, details, [action])
+    return RuleResult(True, 2, details, [action], margins=margins)
 
 
 @rule("RECOV_ILLNESS_FLAG", outcome="hrv_z_30d@1")
@@ -414,13 +438,15 @@ def recov_illness_flag(ctx: RuleContext, p: dict) -> RuleResult:
         return RuleResult(False, status="no_data", details={"rhr_z": rz, "hrv_z": hz})
     details = {"rhr_z": rz, "hrv_z": hz, "resting_hr": t.get("resting_hr"), "hrv": t.get("hrv"),
                "rhr_z_threshold": p["rhr_z_threshold"], "hrv_z_threshold": p["hrv_z_threshold"]}
+    margins = [Margin("resting HR vs 30-day baseline", rz, ">=", p["rhr_z_threshold"], "SD"),
+               Margin("HRV vs 30-day baseline", hz, "<=", p["hrv_z_threshold"], "SD")]
     if not (rz >= p["rhr_z_threshold"] and hz <= p["hrv_z_threshold"]):
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     action = Action(
         f"Rest today (nothing above RPE 3): resting HR is up {rz:.1f} SD and HRV down {abs(hz):.1f} SD "
         f"together, a pattern seen with illness or overreaching. If you're sick, log it so baselines skip it",
         "max_session_rpe", "<=", 3, ctx.date)
-    return RuleResult(True, 3, details, [action])
+    return RuleResult(True, 3, details, [action], margins=margins)
 
 
 # ------------------------------------------------------------------ sleep
@@ -431,8 +457,9 @@ def sleep_short(ctx: RuleContext, p: dict) -> RuleResult:
     if any(v is None for v in nights):
         return RuleResult(False, status="no_data", details={"nights": nights})
     details = {"nights_min": nights, "min_minutes": minimum, "consecutive_nights": n}
+    margins = [Margin(f"longest of the last {n} nights", max(nights), "<", minimum, "min", 60)]
     if not all(v < minimum for v in nights):
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     tomorrow = ctx.date + timedelta(days=1)
     hours, mins = divmod(int(minimum), 60)
     actions = [Action(f"Get at least {hours}h{mins:02d} of sleep tonight ({n} short nights in a row, "
@@ -445,7 +472,7 @@ def sleep_short(ctx: RuleContext, p: dict) -> RuleResult:
         details["bedtime_target"] = fmt_hour(bedtime)
         actions.append(Action(f"Be in bed by {fmt_hour(bedtime)} tonight",
                               "bedtime_hour", "<=", round(bedtime, 2), tomorrow))
-    return RuleResult(True, 2, details, actions)
+    return RuleResult(True, 2, details, actions, margins=margins)
 
 
 @rule("SLEEP_CAFFEINE_CUTOFF", outcome="sleep_score@1")
@@ -456,11 +483,12 @@ def sleep_caffeine_cutoff(ctx: RuleContext, p: dict) -> RuleResult:
     last = y.get("last_caffeine_hour")
     cutoff = p["cutoff_hour"]
     details = {"last_caffeine_hour_yesterday": last, "cutoff_hour": cutoff}
+    margins = [Margin("last caffeine yesterday", last, ">", cutoff, "clock")] if last is not None else []
     if last is None or last <= cutoff:
-        return RuleResult(False, details=details)
+        return RuleResult(False, details=details, margins=margins)
     action = Action(f"No caffeine after {fmt_hour(cutoff)} today (yesterday's last was {fmt_hour(last)})",
                     "last_caffeine_hour", "<=", cutoff, ctx.date)
-    return RuleResult(True, 1, details, [action])
+    return RuleResult(True, 1, details, [action], margins=margins)
 
 
 # ------------------------------------------------------------------ injury

@@ -34,12 +34,57 @@ class Action:
 
 
 @dataclass
+class Margin:
+    """One threshold condition of a rule, kept so the briefing can say how close it came (K1).
+
+    `value` and `threshold` are in display units (`unit`). The rule fires on this condition when
+    `value <fires> threshold`. A rule that didn't fire is a near miss when every unmet condition is
+    within `near_frac x scale` of its threshold (ANALYSIS_BRIEFING.near_frac); `scale` is the
+    condition's natural step: 1 for z-scores, the threshold itself for percentages and caps.
+    """
+
+    label: str
+    value: float
+    fires: str
+    threshold: float
+    unit: str = ""
+    scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.fires not in ("<", "<=", ">", ">="):
+            raise ValueError(f"bad margin comparator {self.fires}")
+        self.value, self.threshold, self.scale = float(self.value), float(self.threshold), abs(float(self.scale)) or 1.0
+
+    @property
+    def met(self) -> bool:
+        v, t = self.value, self.threshold
+        return {"<": v < t, "<=": v <= t, ">": v > t, ">=": v >= t}[self.fires]
+
+    @property
+    def distance(self) -> float:
+        """How far the value is from firing, in the threshold's own units (0 when met)."""
+        return 0.0 if self.met else abs(self.value - self.threshold)
+
+    def as_dict(self) -> dict:
+        return {"label": self.label, "value": round(self.value, 3), "fires": self.fires,
+                "threshold": round(self.threshold, 3), "unit": self.unit, "scale": round(self.scale, 3),
+                "met": self.met, "distance": round(self.distance, 3)}
+
+
+def near_miss(margins: list[dict], near_frac: float) -> bool:
+    """A rule that didn't fire came close: some condition is unmet, and every unmet one is near."""
+    unmet = [m for m in margins if not m["met"]]
+    return bool(unmet) and all(m["distance"] <= near_frac * m["scale"] + 1e-9 for m in unmet)
+
+
+@dataclass
 class RuleResult:
     fired: bool
     severity: int | None = None  # 1 info, 2 caution, 3 important
     details: dict = field(default_factory=dict)
     actions: list[Action] = field(default_factory=list)
     status: str = "evaluated"  # evaluated | no_data | dormant | error
+    margins: list[Margin] = field(default_factory=list)  # threshold conditions, for near misses (K1)
 
 
 @dataclass

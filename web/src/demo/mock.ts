@@ -8,7 +8,7 @@ import {
   type Journal, type LiftSet, type Meal, type Planned, type Profile, type Proposals, type Recommendation,
   type Goal, type GoalProgress, type PerfTest, type Rule, type SavedMeal, type Target, type TargetProposal, type TestKey,
   type TagCode, type TestProtocol, type TestsData, type Workout, type ZonesData, type LibraryData, type LibrarySession,
-  type ShoulderState, type LiftSuggestion,
+  type ShoulderState, type LiftSuggestion, type BriefingBasis, type BriefingSection,
 } from "../api";
 import { addDays, isoDate, parseIso } from "../dates";
 
@@ -404,10 +404,53 @@ const mkAction = (i: number, d: string, graded: boolean): Action => {
     actual_value: graded ? r1(metric === "max_rpe" ? (followed ? 5 : 7) : metric === "sleep_total_min" ? 400 + jitter(40) : 1.3 + jitter(0.3)) : null,
     outcome_delta: graded ? r1(jitter(0.6)) : null };
 };
+// K1-K3: the detailed briefing, every sentence citing the observations and actions behind it.
+const ob = (id: string, text: string, values: Record<string, unknown> = {}): BriefingBasis =>
+  ({ id, kind: "observation", text, values });
+const ac = (id: string, text: string): BriefingBasis => ({ id, kind: "action", text, values: {} });
+const B = {
+  hrv: ob("rec.hrv", "HRV last night was 61 ms, 0.4 SD above your 30-day baseline.", { hrv_ms: 61, hrv_vs_baseline_sd: 0.4 }),
+  rhr: ob("rec.rhr", "Resting HR was 48 bpm, 0.3 SD below baseline.", { resting_hr_bpm: 48, resting_hr_vs_baseline_sd: -0.3 }),
+  sleep: ob("rec.sleep", "Sleep last night was 7h32 (score 82), 14 min more than the 14-day mean of 7h18.",
+    { sleep: "7h32", sleep_score: 82, vs_mean_min: 14 }),
+  bed: ob("rec.bedtime", "Bedtime was 23:05, about the usual time (23:10).", { bedtime: "23:05", usual: "23:10" }),
+  near: ob("near.recov_high_load_low_hrv", "Close to a flag (High load followed by low HRV), not raised: yesterday's load vs usual 1.4 SD (met); HRV vs 30-day baseline -0.8 SD (flags at or under -1.0 SD).",
+    { rule: "RECOV_HIGH_LOAD_LOW_HRV" }),
+  game: ob("train.yesterday_1", "Yesterday: game, 85 min at RPE 8 (planned 8), load 204.", { minutes: 85, rpe: 8, load: 204 }),
+  phase: ob("train.phase", "This is week 3 of the base phase.", { phase: "base", week: 3 }),
+  plan: ob("train.today_1", "Planned today: Easy run, 30 min at RPE 3. Purpose: easy aerobic volume.", { minutes: 30, rpe: 3 }),
+  easy: ac("act_1", "Keep today easy: nothing above RPE 6, since you played a game (RPE 8) yesterday"),
+  food: ob("nut.yesterday", "Yesterday: 2715 kcal (within the 2700-3000 kcal target) and 108 g protein (1.3 g/kg, target 1.4+ g/kg).",
+    { kcal: 2715, protein_g: 108, protein_g_per_kg: 1.3 }),
+  log: ob("nut.logging", "Food was logged completely on 6 of the last 7 days.", { complete_days: 6, of: 7 }),
+  prot: ac("act_2", "Add a protein-rich snack today: yesterday was 1.3 g/kg, under your 1.4 g/kg target"),
+  learn: ob("learn.1", "After nights under 7 h, next-day energy is about 0.6 points lower (likely).", { confidence: "likely" }),
+};
+const BRIEFING: BriefingSection[] = [
+  { section: "recovery", title: "Recovery", source: "llm", sentences: [
+    { text: "Your HRV was 61 ms last night, 0.4 SD above your baseline, and resting HR was 48 bpm.", basis: [B.hrv, B.rhr] },
+    { text: "You slept 7h32 with a score of 82, 14 min more than your 14-day mean, and went to bed about the usual time.", basis: [B.sleep, B.bed] },
+    { text: "The high-load, low-HRV flag wasn't raised: HRV sat at -0.8 SD against a flag at -1.0 SD.", basis: [B.near] },
+  ] },
+  { section: "training", title: "Training", source: "llm", sentences: [
+    { text: "Yesterday's game ran 85 min at RPE 8, as planned, for a load of 204.", basis: [B.game] },
+    { text: "You're in week 3 of the base phase, with an easy 30 min run planned for aerobic volume.", basis: [B.phase, B.plan] },
+    { text: "Keep today easy, nothing above RPE 6, since you played a game yesterday.", basis: [B.easy] },
+  ] },
+  { section: "nutrition", title: "Nutrition", source: "llm", sentences: [
+    { text: "Yesterday came to 2715 kcal, inside the 2700-3000 target, with 108 g of protein (1.3 g/kg).", basis: [B.food] },
+    { text: "Add a protein-rich snack today to get back over your 1.4 g/kg target.", basis: [B.prot, B.food] },
+    { text: "Food was logged completely on 6 of the last 7 days.", basis: [B.log] },
+  ] },
+  { section: "outlook", title: "Outlook", source: "llm", sentences: [
+    { text: "After nights under 7 h, your next-day energy is about 0.6 points lower (likely).", basis: [B.learn] },
+  ] },
+];
 const todayRec: Recommendation = {
   id: 900, date: TODAY, kind: "daily", rendered_text: TODAY_TEXT, rating: null, output_check: "passed", llm_model: "qwen3:14b",
   actions: [mkAction(0, TODAY, false), mkAction(1, TODAY, false)],
   flags: [{ rule_id: "TRAIN_POST_GAME", domain: "training", severity: 2, description: "Game or hard session yesterday" }],
+  briefing: BRIEFING,
 };
 const recommendations: Recommendation[] = [todayRec, ...Array.from({ length: 12 }, (_, i) => {
   const d = day(-1 - i);

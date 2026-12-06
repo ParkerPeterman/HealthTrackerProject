@@ -8,6 +8,7 @@ Each week, every pair that runs side by side is compared over the seven days, an
   daily_adjust   F4 (shadow) would have changed a day with a hard or moderate session planned
   readiness      old: a recovery flag or low HRV z                  | new: G1 score under 35 (or 50+ despite a flag)
   effects        old: the OLS+HAC test calls a hypothesis supported | new: B1's P(|effect| > SWC) at least 0.8
+  briefing       K2: briefing sections the LLM phrased vs those that fell back to the template
   promotion      old: followed vs not, raw                          | new: G5's within-state comparison (sign or
                                                                        conclusion differs)
 
@@ -124,9 +125,26 @@ def promotion(conn, start: date, end: date) -> dict:
     return {"n_compared": len(rows), "disagree": diff}
 
 
-COMPARISONS = {"hrv_status": hrv_status, "illness": illness, "daily_adjust": daily_adjust, "readiness": readiness,
+def briefing(conn, start: date, end: date) -> dict:
+    """K2: briefing sections the LLM phrased (or tried to) against those that fell back to the template."""
+    rows = fetch_all(conn, """SELECT r.date, b.section, b.source, b.guard FROM analytics.briefing_section b
+                              JOIN analytics.recommendation r ON r.id = b.recommendation_id
+                              WHERE r.date BETWEEN %s AND %s AND b.source <> 'template'
+                              ORDER BY r.date, b.position""", (start, end))
+    diff = []
+    for r in rows:
+        if r["source"] != "template_fallback":
+            continue
+        tries = (r["guard"] or {}).get("attempts")
+        last = tries[-1].get("problems") if isinstance(tries, list) and tries else (r["guard"] or {}).get("problems")
+        diff.append({"date": r["date"], "section": r["section"], "problems": (last or [])[:3]})
+    return {"n_compared": len(rows), "disagree": diff}
+
+
+COMPARISONS = {"briefing": briefing, "hrv_status": hrv_status, "illness": illness, "daily_adjust": daily_adjust, "readiness": readiness,
                "readiness_v2": readiness_v2, "effects": effects, "promotion": promotion}
-WORDS = {"hrv_status": "days the HRV band and the old z-score disagreed",
+WORDS = {"briefing": "briefing sections that fell back to the template (the guard or the LLM failed)",
+         "hrv_status": "days the HRV band and the old z-score disagreed",
          "illness": "days only one of the illness checks fired",
          "daily_adjust": "planned hard days the daily adjustment would have changed",
          "readiness": "days the readiness score and the old flags disagreed",
