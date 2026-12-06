@@ -30,7 +30,11 @@ DAILY_ENDPOINTS: dict[str, str] = {
     "daily_summary": "get_user_summary",
     "heart_rates": "get_heart_rates",
     "max_metrics": "get_max_metrics",
+    "stress": "get_stress_data",   # I2: ~3-min stress and Body Battery arrays
+    "steps": "get_steps_data",     # I2: 15-minute step buckets
 }
+
+OPTIONAL_ENDPOINTS = {"stress", "steps"}
 
 RUN_TYPES = {"running", "treadmill_running", "trail_running", "track_running", "street_running"}
 # Other HR-tracked endurance work: per-second HR gives real time in zones and TRIMP (A5, A6).
@@ -93,7 +97,14 @@ def fetch_days(client, start: date, end: date, pause_s: float = 0.3) -> int:
     while day <= end:
         with connect() as conn:
             for endpoint, method in DAILY_ENDPOINTS.items():
-                payload = _call(getattr(client, method), day.isoformat())
+                if endpoint in OPTIONAL_ENDPOINTS:
+                    try:  # I2: an intraday endpoint failing never costs the day's sleep and HRV
+                        payload = _call(getattr(client, method), day.isoformat())
+                    except Exception:  # noqa: BLE001
+                        log.warning("Garmin %s for %s failed; skipping it", endpoint, day, exc_info=True)
+                        continue
+                else:
+                    payload = _call(getattr(client, method), day.isoformat())
                 if payload in (None, {}, []):
                     continue
                 new += store_raw(conn, "garmin", endpoint, day, payload)

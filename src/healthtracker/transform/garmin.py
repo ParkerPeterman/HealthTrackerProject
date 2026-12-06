@@ -7,6 +7,7 @@ defensive because the API is unofficial and fields come and go.
 
 from __future__ import annotations
 
+import logging
 import statistics
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -423,4 +424,11 @@ def load_all(conn: psycopg.Connection, start: date | None = None, end: date | No
     n += load_activities(conn, start, end)
     n += load_fit(conn, start - timedelta(days=1) if start else None, end + timedelta(days=1) if end else None)
     n += resolve_overlaps(conn, start)
+    from healthtracker.transform.intraday import load_intraday
+
+    try:
+        with conn.transaction():  # I2 fails soft: a bad intraday payload never stops the daily load
+            n += load_intraday(conn, start, end)
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("intraday load failed")
     return n
