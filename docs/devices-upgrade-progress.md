@@ -20,6 +20,7 @@ per work item, nothing pushed. Every convention in `docs/analysis-upgrade-progre
 | I7 | `stats/notification_stress.py`: event study on Garmin stress with controls, channel -> app -> category pooling, pre-trend check, within-day permutation null, 30-event minimum; app opens as association only; `COMP_SCREEN_EFFECTS` shadow | 058 |
 | I8 | `screen/advice.py`: ladder mute -> batch -> quiet window -> uninstall (messaging at most batch), bedtime do-not-disturb from I6, noisy channels without stress evidence; B7 block experiments graded through new metrics; `COMP_SCREEN_ADVICE` shadow | 059 |
 | I10 | Evaluation rows for the three screen plants, storage, runtime; `docs/evaluation.md` rerun | – |
+| Docs + screenshots | README, design notes, these notes; `scripts/screenshots.py` (Playwright, 412 px and 1280 px, medication answered empty); every page regenerated from the 120-day demo with devices; index in `docs/screenshots/README.md` | – |
 
 ## Next, in order
 

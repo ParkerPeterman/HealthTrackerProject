@@ -15,7 +15,8 @@ coaching message. Everything runs on my own machine.
   <img src="docs/screenshots/app-screens-notifications.png" width="230" alt="Screens: notifications by app and channel, with the stress finding and a suggestion to try">
 </p>
 
-*Screenshots use the synthetic demo athlete; no real health data is in this repo.*
+*Screenshots use the synthetic demo athlete; no real health data is in this repo.
+[Every page, phone and desktop](docs/screenshots/README.md).*
 
 ## How it works
 
