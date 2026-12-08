@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import date, timedelta
 from datetime import date as Date
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from healthtracker.api.deps import bad_request, get_conn, local_date, not_found
 from healthtracker.api.routes.goals import goals_summary
+from healthtracker.api.routes.training import ADDON_NAMES
 from healthtracker.db import execute, fetch_all, fetch_one
 from healthtracker.goals.targets import decide_target, pending_target_proposals
 from healthtracker.jsonutil import to_jsonable
@@ -30,8 +32,28 @@ def _recommendation(conn: psycopg.Connection, rec: dict | None) -> dict | None:
                                         JOIN analytics.rule r USING (rule_id)
                                         WHERE a.recommendation_id = %s AND a.visible ORDER BY a.id""", (rec["id"],))
     rec["flags"] = [f for f in (rec.get("decisions") or {}).get("fired", []) if f.get("visible")]
+    rec["briefing"] = briefing_sections(conn, rec["id"])
     rec.pop("input_snapshot", None)
     return rec
+
+
+def briefing_sections(conn: psycopg.Connection, rec_id: int) -> list[dict]:
+    """K3: the shown briefing sections, each sentence with the observations and actions behind it."""
+    from healthtracker.recommend.observations import SECTION_TITLES
+
+    rows = fetch_all(conn, """SELECT section, sentences, observations, actions, source, guard
+                              FROM analytics.briefing_section WHERE recommendation_id = %s AND shown
+                              ORDER BY position""", (rec_id,))
+    out = []
+    for r in rows:
+        items = {o["id"]: {"id": o["id"], "kind": "observation", "text": o["text"], "values": o.get("values") or {}}
+                 for o in r["observations"]}
+        items.update({a["id"]: {"id": a["id"], "kind": "action", "text": a["text"], "values": {}} for a in r["actions"]})
+        out.append({"section": r["section"], "title": SECTION_TITLES.get(r["section"], r["section"]),
+                    "source": r["source"],
+                    "sentences": [{"text": s["text"], "basis": [items[x] for x in s.get("refs", []) if x in items]}
+                                  for s in r["sentences"]]})
+    return out
 
 
 @router.get("/today")
@@ -49,8 +71,9 @@ def today(day: date | None = None, conn: psycopg.Connection = Depends(get_conn))
     tz_row = fetch_one(conn, "SELECT timezone FROM core.profile WHERE id = 1")
     weight = fetch_one(conn, """SELECT weight_kg, ts FROM core.body_measurement
                                 WHERE (ts AT TIME ZONE %s)::date = %s ORDER BY ts LIMIT 1""", (tz_row["timezone"], d))
-    planned = fetch_all(conn, """SELECT * FROM core.planned_session WHERE date = %s AND status <> 'skipped'
-                                 ORDER BY session_type = 'game' DESC""", (d,))
+    planned = fetch_all(conn, f"""SELECT p.*, {ADDON_NAMES} FROM core.planned_session p
+                                  WHERE date = %s AND status <> 'skipped'
+                                  ORDER BY session_type = 'game' DESC, id""", (d,))
     injuries = fetch_all(conn, """SELECT i.id, i.body_part, i.side, i.status,
                                          EXISTS (SELECT 1 FROM core.injury_checkin c
                                                  WHERE c.injury_id = i.id AND c.date = %s) AS checked_in
@@ -170,6 +193,22 @@ def decide_rule_status(proposal_id: int, body: DecisionIn, conn: psycopg.Connect
     return {"ok": True}
 
 
+@router.get("/shadow-log")
+def shadow_log(weeks: int = 4, conn: psycopg.Connection = Depends(get_conn)) -> list[dict]:
+    """Section 13: where the old and new logic disagreed, week by week."""
+    return to_jsonable(fetch_all(conn, """SELECT * FROM analytics.shadow_log
+                                          WHERE week_start >= (SELECT max(week_start) FROM analytics.shadow_log) - %s * 7
+                                          ORDER BY week_start DESC, component""", (max(weeks - 1, 0),)))
+
+
+@router.get("/advice-grades")
+def advice_grades(conn: psycopg.Connection = Depends(get_conn)) -> list[dict]:
+    """G5: what following each rule's advice did on comparable days, with the raw comparison beside it."""
+    from healthtracker.recommend.fair import latest_grades
+
+    return to_jsonable(sorted(latest_grades(conn, local_date(conn)).values(), key=lambda r: r["rule_id"]))
+
+
 @router.get("/rules")
 def rules(conn: psycopg.Connection = Depends(get_conn)) -> list[dict]:
     rows = fetch_all(conn, """SELECT r.*, p.n_actions, p.followed_rate, p.avg_outcome_when_followed,
@@ -177,8 +216,18 @@ def rules(conn: psycopg.Connection = Depends(get_conn)) -> list[dict]:
                               FROM analytics.rule r LEFT JOIN analytics.v_rule_performance p USING (rule_id)
                               ORDER BY r.domain, r.rule_id""")
     params = fetch_all(conn, "SELECT * FROM analytics.rule_parameter ORDER BY rule_id, name")
+    from healthtracker.components import schedule
+
+    try:  # section 14: when each shadow part is due; never worth breaking the rules list over
+        with conn.transaction():
+            sched = {s["code"]: s for s in schedule(conn, local_date(conn))}
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("component schedule failed")
+        sched = {}
     for r in rows:
         r["parameters"] = [p for p in params if p["rule_id"] == r["rule_id"]]
+        s = sched.get(r["rule_id"])
+        r["schedule"] = ({k: s[k] for k in ("planned_on", "note", "due", "evidence", "gate_met")} if s else None)
     return to_jsonable(rows)
 
 
@@ -191,7 +240,7 @@ def put_rule_status(rule_id: str, body: StatusIn, conn: psycopg.Connection = Dep
     try:
         set_status(conn, rule_id, body.status)
     except ValueError as exc:
-        raise not_found(str(exc)) from exc
+        raise (not_found if "unknown" in str(exc) else bad_request)(str(exc)) from exc
     return {"ok": True}
 
 
@@ -215,7 +264,9 @@ def put_param(rule_id: str, name: str, body: ParamIn, conn: psycopg.Connection =
 @router.get("/hypotheses")
 def hypotheses(conn: psycopg.Connection = Depends(get_conn)) -> list[dict]:
     rows = fetch_all(conn, """SELECT h.*, i.status AS insight_status, i.summary, i.effect_size, i.ci_low, i.ci_high,
-                                     i.p_adjusted, i.n_exposed, i.n_unexposed, i.replicated, i.computed_at
+                                     i.p_adjusted, i.n_exposed, i.n_unexposed, i.replicated, i.computed_at,
+                                     i.confidence, i.probability, i.what_would_change, i.shown,
+                                     i.record->>'text' AS claim
                               FROM analytics.hypothesis h
                               LEFT JOIN LATERAL (SELECT * FROM analytics.insight x WHERE x.hypothesis_id = h.id
                                                  ORDER BY computed_at DESC LIMIT 1) i ON true
@@ -253,6 +304,71 @@ def start_experiment(body: ExperimentIn, conn: psycopg.Connection = Depends(get_
     except ValueError as exc:
         raise bad_request(str(exc)) from exc
     return {"id": eid}
+
+
+@router.get("/insights/week")
+def week_insights(conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """C3: this week's ranked insights (at most three), once the ranking is live."""
+    from healthtracker.components import component_status, is_live
+
+    live = is_live(component_status(conn), "COMP_INSIGHT_RANKING")
+    rows = fetch_all(conn, """SELECT week_start, key, kind, text, rating FROM analytics.weekly_insight WHERE shown
+                              AND week_start = (SELECT max(week_start) FROM analytics.weekly_insight)
+                              ORDER BY score DESC""") if live else []
+    # Section 13's target: at least half of the rated insights "new to me".
+    rated = fetch_one(conn, """SELECT count(*) FILTER (WHERE rating = 'new') AS new, count(rating) AS rated
+                               FROM analytics.weekly_insight WHERE shown""")
+    return to_jsonable({"live": live, "insights": rows,
+                        "ratings": {"new": int(rated["new"]), "rated": int(rated["rated"]), "target_share": 0.5}})
+
+
+class InsightRatingIn(BaseModel):
+    rating: Literal["new", "knew"]
+
+
+@router.put("/insights/week/{week_start}/{key}/rating")
+def rate_insight(week_start: date, key: str, body: InsightRatingIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Section 13: "new to me" or "knew it"; the target is at least half new."""
+    n = execute(conn, "UPDATE analytics.weekly_insight SET rating = %s WHERE week_start = %s AND key = %s",
+                (body.rating, week_start, key))
+    if not n:
+        raise not_found()
+    return {"ok": True}
+
+
+@router.get("/experiments/next")
+def suggested_experiment(conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """B7: the block design expected to teach the most now (None if one is already running)."""
+    from healthtracker.stats.designs import DESIGNS, next_experiment
+
+    running = fetch_one(conn, "SELECT 1 FROM analytics.experiment WHERE status IN ('planned','running')")
+    nxt = None if running else next_experiment(conn, local_date(conn))
+    if nxt:
+        des = DESIGNS[nxt["code"]]
+        nxt["conditions"] = {k: v["label"] for k, v in des["conditions"].items()}
+        nxt["outcomes"] = [o for o, _ in des["outcomes"]]
+    return to_jsonable({"suggestion": nxt})
+
+
+class DesignIn(BaseModel):
+    design: str
+    start_date: date | None = None
+
+
+@router.post("/experiments/design")
+def start_block_experiment(body: DesignIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    from healthtracker.stats.designs import DESIGNS, create_block_experiment
+
+    if body.design not in DESIGNS:
+        raise not_found("unknown design")
+    if fetch_one(conn, "SELECT 1 FROM analytics.experiment WHERE status IN ('planned','running')"):
+        raise bad_request("finish or abandon the current experiment first (one at a time keeps results clean)")
+    today = local_date(conn)
+    start = body.start_date or today + timedelta(days=(7 - today.weekday()) % 7 or 7)  # next Monday
+    try:
+        return {"id": create_block_experiment(conn, body.design, start)}
+    except ValueError as exc:
+        raise bad_request(str(exc)) from exc
 
 
 @router.post("/experiments/{experiment_id}/abandon")

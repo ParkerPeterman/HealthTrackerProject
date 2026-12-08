@@ -64,7 +64,8 @@ def run_rules(conn: psycopg.Connection, d: date) -> tuple[RuleContext, list[Eval
         "rule_id": e.rule_id,
         "fired": e.result.fired,
         "severity": e.result.severity if e.result.fired else None,
-        "details": {**to_jsonable(e.result.details), "eval_status": e.result.status},
+        "details": {**to_jsonable(e.result.details), "eval_status": e.result.status,
+                    **({"margins": [m.as_dict() for m in e.result.margins]} if e.result.margins else {})},
     } for e in results]
     upsert(conn, "analytics.daily_flag", rows, conflict=["date", "rule_id"])
     return ctx, results

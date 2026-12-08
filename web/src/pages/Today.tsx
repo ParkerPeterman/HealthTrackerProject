@@ -1,14 +1,19 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type FoodDay, type GoalSummary, type Journal, type Planned, type Today as TodayData } from "../api";
 import {
-  cap, CoachText, Empty, Gauge, Icon, Ring, ScaleRow, sessionLook, Stars, Stepper, useRun, useUnits,
+  api, type BriefingBasis, type BriefingSection, type DayTags, type FoodDay, type GoalSummary, type Journal, type Planned, type ShoulderState, type TagCode,
+  type Today as TodayData,
+} from "../api";
+import {
+  cap, CoachText, Empty, Icon, Ring, Scale, ScaleRow, sessionLook, Sheet, Stars, Stepper, useRun, useUnits,
 } from "../components/ui";
 import { addDays, dayLabel, isoDate } from "../dates";
 import { fromKg, showWeight, toKg, weightUnit } from "../units";
-import { GameSheet } from "./Train";
+import { GameSheet, PlanReasonView } from "./Train";
 import { CheckinSheet } from "./Body";
+import { LibraryDetail } from "./Library";
+import { MedicationCards, MedicationLines } from "./Medication";
 import { STATUS } from "../goals";
 import { WaterCard } from "../components/Water";
 
@@ -25,7 +30,7 @@ export default function Today() {
     refetchInterval: (q) => (q.state.data?.running ? 3000 : false),
   });
   const [wasRunning, setWasRunning] = useState(false);
-  const [sheet, setSheet] = useState<null | "game" | { injury: number; label: string }>(null);
+  const [sheet, setSheet] = useState<null | "game" | { injury: number; label: string } | { plan: Planned }>(null);
 
   useEffect(() => {
     if (pipe?.running) setWasRunning(true);
@@ -95,10 +100,12 @@ export default function Today() {
             <span className="delta muted">of 100</span>
           </div>
         </div>
+        <SevenDay rv={rv} />
+        <Regularity rv={rv} />
       </section>
 
-      <LoadCard load7={num(tr.load_7d)} acwr={num(tr.acute_chronic_ratio)} yesterday={num(tr.load_yesterday)}
-                avg28={num(tr.weekly_avg_load_28d)} />
+      <LoadCard load7={num(tr.internal_load_7d) ?? num(tr.load_7d)} change={num(tr.internal_load_change_vs_prior_week_pct)}
+                acwr={num(tr.acute_chronic_ratio)} chronic={num(tr.chronic_internal_load_per_week)} />
 
       <section className="card hero" aria-label="Today's coaching">
         <div className="spread" style={{ marginBottom: 14 }}>
@@ -108,13 +115,16 @@ export default function Today() {
           </span>
           {rec && (
             <span className="tiny muted">
-              {rec.llm_model && rec.output_check === "passed" ? `Worded by ${rec.llm_model}` : "Plain template"}
+              {rec.llm_model && rec.output_check === "passed" ? `Worded by ${rec.llm_model}`
+                : rec.llm_model && rec.briefing?.some((b) => b.source === "llm") ? `Partly worded by ${rec.llm_model}`
+                : "Plain template"}
             </span>
           )}
         </div>
-        {rec?.rendered_text ? <CoachText text={rec.rendered_text} /> : (
+        {rec?.briefing?.length ? <Briefing sections={rec.briefing} /> : rec?.rendered_text ? <CoachText text={rec.rendered_text} /> : (
           <p style={{ margin: 0 }}>No coaching yet today. It's built each morning after your watch syncs. Tap refresh after syncing.</p>
         )}
+        <MedicationLines date={data.date} />
         {rec && (
           <div className="spread" style={{ marginTop: 4, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
             <span className="tiny muted">Code decides; the LLM only phrases.<br />How useful was this?</span>
@@ -131,7 +141,7 @@ export default function Today() {
 
       <h3 className="section-title">Today's plan</h3>
       {data.planned.length === 0 && <div className="card tight small muted">Nothing planned. Train as you like.</div>}
-      {data.planned.map((p) => <PlanCard key={p.id} p={p} />)}
+      {data.planned.map((p) => <PlanCard key={p.id} p={p} onClick={p.session_code ? () => setSheet({ plan: p }) : undefined} />)}
       <div className="row">
         <button className={`btn grow ${gameToday ? "accent" : ""}`} onClick={() => setSheet("game")}>
           <Icon name="disc" size={18} /> Log a game
@@ -154,7 +164,10 @@ export default function Today() {
       })}
 
       <h3 className="section-title">Check-in</h3>
+      <MedicationCards date={data.date} />
       <JournalCard date={data.date} journal={data.journal} />
+      <TagsCard date={data.date} />
+      <ShoulderCard date={data.date} />
       <WeightCard weightKg={data.weight?.weight_kg ?? null} units={units} />
       <WaterCard />
 
@@ -180,7 +193,15 @@ export default function Today() {
       )}
 
       {sheet === "game" && <GameSheet onClose={() => setSheet(null)} planned={gameToday} />}
-      {sheet && typeof sheet === "object" && (
+      {sheet && typeof sheet === "object" && "plan" in sheet && sheet.plan.session_code && (
+        <Sheet title={cap(sheet.plan.notes || sheet.plan.sport)} onClose={() => setSheet(null)}>
+          <div className="stack">
+            {sheet.plan.reason && <PlanReasonView reason={sheet.plan.reason} optional={sheet.plan.optional} />}
+            <LibraryDetail code={sheet.plan.session_code} date={sheet.plan.date} addons={sheet.plan.addons} />
+          </div>
+        </Sheet>
+      )}
+      {sheet && typeof sheet === "object" && "injury" in sheet && (
         <CheckinSheet injuryId={sheet.injury} label={sheet.label} onClose={() => setSheet(null)} />
       )}
     </div>
@@ -188,6 +209,64 @@ export default function Today() {
 }
 
 /** A ring whose fill is where today sits in your own range: -2 SD empty, +2 SD full (inverted for resting HR). */
+/** K3: the detailed briefing. Tap a sentence to see the observations and actions behind it. */
+function Briefing({ sections }: { sections: BriefingSection[] }) {
+  const [open, setOpen] = useState<string | null>(null);
+  const toggle = (key: string) => setOpen(open === key ? null : key);
+  return (
+    <div className="coach-text briefing">
+      {sections.map((s) => {
+        const shown = s.sentences.findIndex((_, i) => open === `${s.section}-${i}`);
+        return (
+          <div key={s.section}>
+            <strong>{s.title}</strong>
+            <p>
+              {s.sentences.map((x, i) => {
+                const key = `${s.section}-${i}`;
+                const advice = x.basis.some((b) => b.kind === "action");
+                return (
+                  <Fragment key={key}>
+                    {/* a span, not a button: buttons are atomic boxes and break the paragraph's flow */}
+                    <span role="button" tabIndex={0} aria-expanded={open === key}
+                          className={`sentence${advice ? " advice" : ""}${open === key ? " open" : ""}`}
+                          onClick={() => toggle(key)}
+                          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(key); } }}>
+                      {x.text}
+                    </span>{" "}
+                  </Fragment>
+                );
+              })}
+            </p>
+            {shown >= 0 && <Basis items={s.sentences[shown].basis} />}
+          </div>
+        );
+      })}
+      <p className="tiny muted hint">Tap a sentence to see the numbers behind it.</p>
+    </div>
+  );
+}
+
+function Basis({ items }: { items: BriefingBasis[] }) {
+  const scalar = (v: unknown) => typeof v === "number" || typeof v === "string" || typeof v === "boolean";
+  return (
+    <div className="basis" role="region" aria-label="What this sentence is based on">
+      {items.map((b) => (
+        <div key={b.id}>
+          <span className="eyebrow">{b.kind === "action" ? "Action (code-made)" : "Observation"}</span>
+          <div>{b.text}</div>
+          {Object.entries(b.values).some(([, v]) => scalar(v)) && (
+            <div className="vals">
+              {Object.entries(b.values).filter(([, v]) => scalar(v) && v !== "").map(([k, v]) => (
+                <span key={k}>{k.replace(/_/g, " ")} <b>{String(v)}</b></span>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function BaselineRing({ name, hue, value, unit, z, invert }: {
   name: string; hue: string; value: number | undefined; unit: string; z: number | undefined; invert?: boolean;
 }) {
@@ -213,10 +292,55 @@ function BaselineRing({ name, hue, value, unit, z, invert }: {
   );
 }
 
-function LoadCard({ load7, acwr, yesterday, avg28 }: {
-  load7: number | undefined; acwr: number | undefined; yesterday: number | undefined; avg28: number | undefined;
+const BAND_WORD: Record<string, string> = { below: "below", within: "within", above: "above" };
+
+/** A2: the 7-day averages that matter more than any single night, and where they sit in your normal band. */
+function SevenDay({ rv }: { rv: Record<string, number | string | number[]> }) {
+  const hrv7 = rv.hrv_7d_ms as number | undefined;
+  if (hrv7 == null) return null;
+  const band = rv.hrv_normal_band_ms as number[] | undefined;
+  const status = rv.hrv_7d_status as string | undefined;
+  const rhr7 = rv.resting_hr_7d_bpm as number | undefined;
+  const rhrStatus = rv.resting_hr_7d_status as string | undefined;
+  const learning = rv.baseline_learning_days as number | undefined;
+  const cls = status === "below" ? "warn" : status ? "good" : "muted";
+  return (
+    <div className="tiny" style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+      <span className="muted">7-day HRV </span><b className="num">{hrv7} ms</b>
+      {rv.hrv_cv_7d_pct != null && <span className="muted"> · CV {rv.hrv_cv_7d_pct}%</span>}
+      {rhr7 != null && <><span className="muted"> · resting HR </span><b className="num">{rhr7}</b></>}
+      <div className={cls} style={{ marginTop: 4 }}>
+        {status && band
+          ? `HRV ${BAND_WORD[status]} your normal band (${band[0]}–${band[1]} ms)${rhrStatus === "above" ? "; resting HR above its band" : ""}`
+          : learning != null ? `Still learning your normal: ${learning} of 28 days` : "Single nights are noisy; the 7-day average is the signal"}
+      </div>
+    </div>
+  );
+}
+
+/** E1: sleep regularity (SRI: 100 = the same sleep times every day, 0 = no pattern), midpoint spread, weekend shift. */
+function Regularity({ rv }: { rv: Record<string, number | string | number[]> }) {
+  const sri = rv.sleep_regularity_index as number | undefined;
+  if (sri == null) return null;
+  const spread = rv.sleep_midpoint_spread_min as number | undefined;
+  const weekend = rv.weekend_sleep_later_min as number | undefined;
+  return (
+    <div className="tiny" style={{ marginTop: 10 }}>
+      <span className="muted">Sleep regularity </span><b className="num">{sri}</b><span className="muted"> of 100</span>
+      {spread != null && <span className="muted"> · midpoint varies ±{spread} min</span>}
+      {weekend != null && Math.abs(weekend) >= 15 && (
+        <span className="muted"> · weekends {Math.abs(weekend)} min {weekend > 0 ? "later" : "earlier"}</span>
+      )}
+    </div>
+  );
+}
+
+/** D1: decisions use the week-over-week change and chronic load; the ratio is shown only as a description. */
+function LoadCard({ load7, change, acwr, chronic }: {
+  load7: number | undefined; change: number | undefined; acwr: number | undefined; chronic: number | undefined;
 }) {
   const fmt = (v: number | undefined) => (v == null ? "–" : Math.round(v).toLocaleString());
+  const cls = change == null ? "muted" : change > 10 ? "warn" : "good";
   return (
     <section className="card" aria-label="Training load">
       <div className="spread" style={{ alignItems: "flex-end" }}>
@@ -225,14 +349,12 @@ function LoadCard({ load7, acwr, yesterday, avg28 }: {
           <div className="big-num">{fmt(load7)}</div>
         </div>
         <div style={{ textAlign: "right" }}>
-          <div className="eyebrow" style={{ marginBottom: 6 }}>Acute : chronic</div>
-          <div className="big-num md">{acwr?.toFixed(2) ?? "–"}</div>
+          <div className="eyebrow" style={{ marginBottom: 6 }}>vs last week</div>
+          <div className={`big-num md ${cls}`}>{change == null ? "–" : `${change > 0 ? "+" : ""}${Math.round(change)}%`}</div>
         </div>
       </div>
-      <Gauge value={acwr} min={0.4} max={1.8} band={[0.8, 1.3]} hue="load" ticks={[0.4, 0.8, 1.3, 1.8]}
-             label={`Acute to chronic load ratio ${acwr ?? "unknown"}; shaded range 0.8 to 1.3`} />
-      <div className="tiny muted" style={{ marginTop: 6 }}>
-        Yesterday {fmt(yesterday)} · 4-week weekly average {fmt(avg28)} · load = RPE × minutes
+      <div className="tiny muted" style={{ marginTop: 10 }}>
+        Usual week {fmt(chronic)} · acute:chronic {acwr?.toFixed(2) ?? "–"} (descriptive) · runs, rides: heart-rate load; games, lifts: effort × minutes
       </div>
     </section>
   );
@@ -285,7 +407,8 @@ function GoalsCard({ goals }: { goals: GoalSummary[] }) {
 export function PlanCard({ p, onClick }: { p: Planned; onClick?: () => void }) {
   const look = sessionLook(p.session_type, p.sport);
   const meta = [p.planned_duration_min && `${p.planned_duration_min} min`, p.planned_rpe && `RPE ${p.planned_rpe}`,
-    p.focus_muscles?.length ? p.focus_muscles.join(", ").replaceAll("_", " ") : null].filter(Boolean).join(" · ");
+    p.focus_muscles?.length ? p.focus_muscles.join(", ").replaceAll("_", " ") : null,
+    p.addon_names?.length ? `+ ${p.addon_names.join(", ")}` : null].filter(Boolean).join(" · ");
   const body = (
     <>
       <span className={`icon-circle ${look.hue}`}><Icon name={look.icon} size={19} /></span>
@@ -350,7 +473,7 @@ const JOURNAL_FIELDS: { key: keyof Journal; name: string; hint: string }[] = [
   { key: "mood", name: "Mood", hint: "1 low · 5 great" },
   { key: "soreness", name: "Soreness", hint: "1 none · 5 very" },
   { key: "stress", name: "Stress", hint: "1 calm · 5 high" },
-  { key: "motivation", name: "Motivation", hint: "1 none · 5 fired up" },
+  { key: "sleep_quality", name: "Sleep quality", hint: "1 awful · 5 great" },
 ];
 
 function DoneRow({ text, action, onClick }: { text: string; action: string; onClick: () => void }) {
@@ -393,6 +516,38 @@ function JournalCard({ date, journal }: { date: string; journal: Journal | null 
   );
 }
 
+const TAG_LABEL: Record<TagCode, string> = {
+  sick: "Sick", travel: "Travel", alcohol: "Drinks", high_stress: "High stress", dizzy: "Dizzy",
+  dizzy_training: "Dizzy in training", hamstring_tight: "Tight hamstring", groin_tweak: "Groin tweak",
+  shoulder_sore: "Sore shoulders",
+};
+
+/** Optional one-tap tags for the day. Each tap saves; sick and travel days stay out of baselines. */
+function TagsCard({ date }: { date: string }) {
+  const qc = useQueryClient();
+  const run = useRun();
+  const { data } = useQuery({ queryKey: ["tags", date], queryFn: () => api.get<DayTags>(`/tags/${date}`) });
+  if (!data) return null;
+  const toggle = (t: TagCode) => run(async () => {
+    const tags = data.tags.includes(t) ? data.tags.filter((x) => x !== t) : [...data.tags, t];
+    await api.put(`/tags/${date}`, { tags });
+    qc.invalidateQueries({ queryKey: ["tags", date] });
+    qc.invalidateQueries({ queryKey: ["events"] });
+    qc.invalidateQueries({ queryKey: ["shoulder", date] });
+  });
+  return (
+    <div className="card tight stack" style={{ gap: 10 }}>
+      <div className="spread"><span className="small" style={{ fontWeight: 550 }}>Anything to note?</span><span className="tiny muted">optional</span></div>
+      <div className="row wrap" role="group" aria-label="Tags for today">
+        {data.available.map((t) => (
+          <button key={t} type="button" aria-pressed={data.tags.includes(t)} className={`chip${data.tags.includes(t) ? " on" : ""}`}
+                  onClick={() => toggle(t)}>{TAG_LABEL[t]}</button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function WeightCard({ weightKg, units }: { weightKg: number | null; units: "imperial" | "metric" }) {
   const qc = useQueryClient();
   const run = useRun();
@@ -426,6 +581,32 @@ function WeightCard({ weightKg, units }: { weightKg: number | null; units: "impe
       </div>
       <p className="tiny muted" style={{ margin: 0 }}>
         Same scale, after waking, before eating. Day-to-day swings are mostly water; the trend line smooths them out.
+      </p>
+    </div>
+  );
+}
+
+/** F2: while the shoulders are flagged (a sore tag or check-in this week), a 0-10 check-in each day. */
+function ShoulderCard({ date }: { date: string }) {
+  const qc = useQueryClient();
+  const run = useRun();
+  const { data } = useQuery({ queryKey: ["shoulder", date], queryFn: () => api.get<ShoulderState>(`/shoulder/${date}`) });
+  if (!data || data.source === "injury" || (!data.flagged && data.pain_today == null)) return null;
+  const save = (v: number | null) => v != null && run(async () => {
+    await api.put(`/shoulder/${date}`, { pain: v });
+    qc.invalidateQueries({ queryKey: ["shoulder", date] });
+  }, "Shoulder check-in saved");
+  return (
+    <div className="card tight stack" style={{ gap: 10 }}>
+      <div className="spread">
+        <span className="small" style={{ fontWeight: 550 }}>Shoulder pain today</span>
+        <span className="tiny muted">0 none · 10 worst</span>
+      </div>
+      <Scale n={11} start={0} value={data.pain_today} onChange={save} label="shoulder pain" />
+      <p className="tiny muted" style={{ margin: 0 }}>
+        {data.flagged
+          ? "Asked daily while your shoulders are sore. Landmine presses replace overhead pressing until two low days in a row."
+          : "Shoulders look fine again. This check-in stops tomorrow."}
       </p>
     </div>
   );

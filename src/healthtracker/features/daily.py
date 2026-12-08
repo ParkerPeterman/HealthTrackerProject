@@ -8,7 +8,8 @@ requested window is written, so any day can be rebuilt safely.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -16,6 +17,11 @@ import psycopg
 
 from healthtracker.config import get_settings
 from healthtracker.db import fetch_df, fetch_one, upsert
+from healthtracker.features.intensity import rolling_shares, session_zones
+from healthtracker.features.sleep import regularity
+from healthtracker.features.zones import hr_max
+from healthtracker.planning.prehab import prehab_params
+from healthtracker.planning.season import phase_on, phases
 from healthtracker.profile import Profile, load_profile
 
 FEATURE_COLUMNS = [
@@ -28,7 +34,32 @@ FEATURE_COLUMNS = [
     "caffeine_mg", "last_caffeine_hour", "alcohol_drinks", "mood", "energy", "soreness",
     "injury_active", "max_pain_activity", "hrv_7d_avg", "hrv_30d_avg", "hrv_z_30d",
     "rhr_z_30d", "sleep_score_z_30d", "load_z_28d",
+    # A4 data quality and context
+    "watch_overnight", "sleep_plausible", "is_sick", "is_travel", "tag_alcohol", "tag_stress", "tag_dizzy",
+    "tag_dizzy_training", "tag_hamstring", "tag_groin", "tz_offset_min", "tz_change", "dst_week",
+    "ln_hrv", "resp_rate", "load_internal",
+    # D1 decisions: uncoupled EWMAs and week-over-week change per channel
+    "acute_ewma", "chronic_ewma", "load_week", "load_week_prev", "load_week_change_pct", "run_load_week",
+    "run_load_week_prev", "plyo_week", "plyo_week_prev", "sprint_week", "sprint_week_prev",
+    "zone_min_14d", "easy_pct_14d", "mid_pct_14d", "season_phase",
+    # F2 shoulders
+    "tag_shoulder", "shoulder_pain",
+    # E1 sleep regularity
+    "sri_7d", "sri_28d", "sri_pairs_28d", "midpoint_sd_7d", "midpoint_sd_28d", "weekend_gap_min_28d",
+    # E2 my own sleep rating
+    "sleep_quality",
+    # B3 doses
+    "bedtime_hour", "training_min", "caffeine_hours_before_bed",
+    # E3 sleep drivers
+    "train_end_hour", "water_late_ml",
 ]
+
+# One-tap tags (behavior_event codes) -> daily flag columns.
+TAG_FLAGS = {"is_sick": {"sick"}, "is_travel": {"travel"}, "tag_dizzy": {"dizzy", "dizzy_training"},
+             "tag_dizzy_training": {"dizzy_training"}, "tag_hamstring": {"hamstring_tight"},
+             "tag_groin": {"groin_tweak"}}
+# Plausible overnight values; anything outside is a sensor or sync problem, not physiology.
+PLAUSIBLE = {"sleep_total_min": (180, 840), "hrv": (10, 250), "sleep_rhr": (30, 110)}
 
 GRAMS_ALCOHOL_PER_DRINK = 14.0  # US standard drink
 
@@ -40,19 +71,14 @@ def _hard_rpe_threshold(conn: psycopg.Connection) -> float:
     return float(row["value"]) if row else 7.0
 
 
-def estimate_hr_max(conn: psycopg.Connection, profile: Profile, on: date) -> float:
-    row = fetch_one(conn, """SELECT max(max_hr) AS m FROM core.v_workout
-                             WHERE start_ts > now() - interval '365 days'""")
-    observed = float(row["m"]) if row and row["m"] else None
-    age = profile.age_on(on)
-    formula = 208 - 0.7 * age if age else None  # Tanaka et al. 2001
-    candidates = [v for v in (observed, formula) if v]
-    return max(candidates) if candidates else 190.0
+def estimate_hr_max(conn: psycopg.Connection, profile: Profile | None = None, on: date | None = None) -> float | None:
+    """Max HR from the current zones (D3), else the highest recorded session max. Never an age formula."""
+    return hr_max(conn)
 
 
-def impute_rpe(avg_hr: float | None, hr_max: float) -> float:
+def impute_rpe(avg_hr: float | None, hr_max: float | None) -> float:
     """sRPE needs RPE; when a session has none, estimate it from %HRmax (CR-10 style)."""
-    if avg_hr is None or np.isnan(avg_hr):
+    if avg_hr is None or np.isnan(avg_hr) or not hr_max:
         return 5.0
     pct = avg_hr / hr_max
     for limit, rpe in ((0.60, 2), (0.70, 3), (0.80, 5), (0.87, 7), (0.93, 8)):
@@ -205,17 +231,25 @@ def compute_features(conn: psycopg.Connection, end: date) -> pd.DataFrame:
         df = df.join(frame, how="left")
 
     # sleep (date = wake-up date)
+    # Sleep timing is on the local clock where I slept (Garmin's local timestamps), else my home zone.
     sleep = fetch_df(
         conn,
         """SELECT date, sleep_score, total_min AS sleep_total_min, overnight_hrv AS hrv,
-                  resting_hr AS sleep_rhr,
+                  resting_hr AS sleep_rhr, tz_offset_min, avg_resp_rate AS resp_rate,
                   round(extract(epoch FROM (
-                      (sleep_start AT TIME ZONE %(tz)s)
-                      + ((sleep_end - sleep_start) / 2) - date::timestamp)) / 60) AS sleep_midpoint_min
+                      coalesce((sleep_start AT TIME ZONE 'UTC') + make_interval(mins => tz_offset_min),
+                               sleep_start AT TIME ZONE %(tz)s)
+                      + ((sleep_end - sleep_start) / 2) - date::timestamp)) / 60) AS sleep_midpoint_min,
+                  round((extract(epoch FROM (
+                      coalesce((sleep_start AT TIME ZONE 'UTC') + make_interval(mins => tz_offset_min),
+                               sleep_start AT TIME ZONE %(tz)s) - (date - 1)::timestamp)) / 3600)::numeric, 2)
+                      AS bedtime_hour
            FROM core.sleep""",
         {"tz": tz},
     )
-    join(sleep, ["sleep_score", "sleep_total_min", "hrv", "sleep_rhr", "sleep_midpoint_min"])
+    join(sleep, ["sleep_score", "sleep_total_min", "hrv", "sleep_rhr", "sleep_midpoint_min", "tz_offset_min",
+                 "resp_rate", "bedtime_hour"])
+    df["ln_hrv"] = np.log(df["hrv"].astype(float).where(df["hrv"] > 0)).round(3)
 
     well = fetch_df(conn, """SELECT date, wear_minutes, resting_hr AS day_rhr, avg_stress,
                                     body_battery_low, vo2max FROM core.daily_wellness""")
@@ -225,22 +259,28 @@ def compute_features(conn: psycopg.Connection, end: date) -> pd.DataFrame:
 
     # workouts and load
     hard_thr = _hard_rpe_threshold(conn)
-    hr_max = estimate_hr_max(conn, profile, end)
+    hr_max_now = estimate_hr_max(conn)
     w = load_workouts(conn, tz)
     if not w.empty:
-        w["rpe_eff"] = [r if pd.notna(r) else impute_rpe(h, hr_max) for r, h in zip(w.rpe, w.avg_hr, strict=False)]
+        w["rpe_eff"] = [r if pd.notna(r) else impute_rpe(h, hr_max_now) for r, h in zip(w.rpe, w.avg_hr, strict=False)]
         w["load"] = w["session_load"].fillna(w["rpe_eff"] * w["duration_s"] / 60.0)
         w["hard"] = w["is_game"] | (w["rpe_eff"] >= hard_thr)
         w["run_km"] = np.where(w["sport"] == "run", w["distance_m"].fillna(0) / 1000.0, 0.0)
         w["manual_game"] = w["is_game"] & (w["source"] == "manual")
+        local_start = pd.to_datetime(w["start_ts"], utc=True).dt.tz_convert(tz)
+        w["end_hour"] = (local_start.dt.hour + local_start.dt.minute / 60 + w["duration_s"] / 3600).round(2)
         per_day = w.groupby("date").agg(
             n_workouts=("id", "count"), session_load=("load", "sum"), had_game=("is_game", "any"),
             any_hard=("hard", "any"), run_km=("run_km", "sum"), manual_game=("manual_game", "any"),
+            training_min=("duration_s", lambda x: x.sum() / 60.0),
+            train_end_hour=("end_hour", "max"),
         ).reset_index()
         join(per_day)
     else:
-        for c in ("n_workouts", "session_load", "had_game", "any_hard", "run_km", "manual_game"):
+        for c in ("n_workouts", "session_load", "had_game", "any_hard", "run_km", "manual_game", "training_min",
+                  "train_end_hour"):
             df[c] = np.nan
+    df["training_min"] = df["training_min"].fillna(0.0).astype(float).round(1)
     df["n_workouts"] = df["n_workouts"].fillna(0).astype(int)
     df["session_load"] = df["session_load"].fillna(0.0).astype(float).round(1)
     for c in ("had_game", "any_hard", "manual_game"):
@@ -257,6 +297,17 @@ def compute_features(conn: psycopg.Connection, end: date) -> pd.DataFrame:
     df["acwr"] = (df["acute_load_7d"] / chronic).where(enough & (chronic > 0)).round(2)
     df["run_km_7d"] = df["run_km"].rolling(7, min_periods=1).sum().round(2)
 
+    # A6: the one internal load scale (TRIMP, or session-RPE calibrated to it), from load_daily.
+    internal = fetch_df(conn, "SELECT date, value AS load_internal FROM analytics.load_daily WHERE channel = 'internal'")
+    join(internal, ["load_internal"])
+    df["load_internal"] = df["load_internal"].astype(float).fillna(0.0).round(1)
+    load_decisions(df, conn)
+    season = phases(conn)  # F1
+    df["season_phase"] = [phase_on(season, d.date()) for d in df.index]
+    shares = rolling_shares(session_zones(conn), df.index)  # D4
+    for c in shares.columns:
+        df[c] = shares[c].astype(float)
+
     # planned games ahead
     games = fetch_df(conn, """SELECT date FROM core.planned_session
                               WHERE session_type = 'game' AND status <> 'skipped'""")
@@ -268,11 +319,11 @@ def compute_features(conn: psycopg.Connection, end: date) -> pd.DataFrame:
     df["next_game_in_days"] = nxt
 
     # running performance: rolling 28-day pace at reference HR
-    ref_hr = float(profile.ref_hr_bpm or round(0.75 * hr_max))
+    ref_hr = float(profile.ref_hr_bpm) if profile.ref_hr_bpm else (round(0.75 * hr_max_now) if hr_max_now else None)
     pts = _run_points(conn, tz)
     paces = []
     for d in df.index:
-        if pts.empty:
+        if pts.empty or ref_hr is None:
             paces.append(np.nan)
             continue
         window = pts[(pts.date > d - pd.Timedelta(days=28)) & (pts.date <= d)]
@@ -312,12 +363,26 @@ def compute_features(conn: psycopg.Connection, end: date) -> pd.DataFrame:
         df[c] = df[c].round(1)
     df["last_meal_hour"] = df["last_meal_hour"].round(1)
     df["last_caffeine_hour"] = df["last_caffeine_hour"].round(1)
+    # E3: water from 20:00 on; unknown (not zero) on days with no water logged at all.
+    water = fetch_df(conn, """SELECT (ts AT TIME ZONE %(tz)s)::date AS date,
+                                     sum(ml) FILTER (WHERE extract(hour FROM ts AT TIME ZONE %(tz)s) >= 20) AS late
+                              FROM core.water_entry GROUP BY 1""", {"tz": tz})
+    df["water_late_ml"] = (pd.Series(water["late"].fillna(0).astype(float).to_numpy(), index=pd.to_datetime(water["date"]))
+                           .reindex(df.index) if not water.empty else np.nan)
+    # B3: this day's last caffeine to that night's bedtime (the night ending tomorrow).
+    df["caffeine_hours_before_bed"] = (df["bedtime_hour"].astype(float).shift(-1)
+                                       - df["last_caffeine_hour"].astype(float)).round(2)
     df["alcohol_drinks"] = (df["alcohol_g"] / GRAMS_ALCOHOL_PER_DRINK).round(1)
     wt = df["weight_kg_smoothed"].fillna(df["weight_kg"])
     df["protein_g_per_kg"] = (df["protein_g"] / wt).round(2)
 
-    journal = fetch_df(conn, "SELECT date, mood, energy, soreness FROM core.journal")
-    join(journal, ["mood", "energy", "soreness"])
+    # The journal's sleep rating is for the night before the morning it's logged (the wake date).
+    journal = fetch_df(conn, """SELECT date, mood, energy, soreness, stress AS journal_stress, sleep_quality
+                                FROM core.journal""")
+    join(journal, ["mood", "energy", "soreness", "journal_stress", "sleep_quality"])
+
+    context_flags(df, conn, tz)
+    df = df.join(regularity(conn, tz, df.index, df["sleep_midpoint_min"]))
 
     # exclusions and injuries
     excl = fetch_df(
@@ -367,6 +432,90 @@ def compute_features(conn: psycopg.Connection, end: date) -> pd.DataFrame:
     return out
 
 
+def weekly_change(this_week: pd.Series, last_week: pd.Series) -> pd.Series:
+    """Week-over-week change in %, undefined when last week had nothing."""
+    return ((this_week - last_week) / last_week * 100).where(last_week > 0).round(1)
+
+
+def load_decisions(df: pd.DataFrame, conn: psycopg.Connection) -> None:
+    """D1: acute and chronic load as separate EWMAs, the chronic one ending before the acute week
+    (no coupling), and week-over-week totals for internal load, running, sprints, and jumps."""
+    load = df["load_internal"]
+    df["acute_ewma"] = load.ewm(span=7, adjust=False).mean().round(1)
+    # Chronic: 28-day EWMA of everything up to 7 days ago, so the latest week isn't in both terms.
+    df["chronic_ewma"] = load.ewm(span=28, adjust=False).mean().shift(7).round(1)
+    df.loc[df.index[:21], "chronic_ewma"] = np.nan  # too little history to call it chronic
+    channels = fetch_df(conn, """SELECT date, channel, value FROM analytics.load_daily
+                                 WHERE channel IN ('internal_run', 'plyo_contacts', 'sprint_m')""")
+    wide = pd.DataFrame(index=df.index)
+    if not channels.empty:
+        channels["date"] = pd.to_datetime(channels["date"])
+        wide = channels.pivot_table(index="date", columns="channel", values="value", aggfunc="sum").reindex(df.index)
+    for src, name in (("load_internal", "load_week"), ("internal_run", "run_load_week"),
+                      ("plyo_contacts", "plyo_week"), ("sprint_m", "sprint_week")):
+        daily = (df[src] if src in df else wide[src] if src in wide else pd.Series(0.0, index=df.index))
+        week = daily.astype(float).fillna(0.0).rolling(7, min_periods=7).sum()
+        df[name] = week.round(1)
+        df[f"{name}_prev"] = week.shift(7).round(1)
+    df["load_week_change_pct"] = weekly_change(df["load_week"], df["load_week_prev"])
+
+
+def _home_offsets(index: pd.DatetimeIndex, tz: str) -> pd.Series:
+    """Home zone's UTC offset (minutes) at 23:00 the evening before each wake date."""
+    zone = ZoneInfo(tz)
+    return pd.Series([zone.utcoffset(datetime.combine(d.date() - timedelta(days=1), time(23))).total_seconds() / 60
+                      for d in index], index=index)
+
+
+def dst_weeks(index: pd.DatetimeIndex, tz: str) -> pd.Series:
+    """True for every day of a Monday-Sunday week in which the home zone changes its UTC offset."""
+    zone = ZoneInfo(tz)
+    weeks: dict[date, bool] = {}
+    out = []
+    for d in index:
+        monday = d.date() - timedelta(days=d.weekday())
+        if monday not in weeks:
+            offsets = {zone.utcoffset(datetime.combine(monday + timedelta(days=k), time(12))) for k in range(7)}
+            weeks[monday] = len(offsets) > 1
+        out.append(weeks[monday])
+    return pd.Series(out, index=index, dtype=bool)
+
+
+def context_flags(df: pd.DataFrame, conn: psycopg.Connection, tz: str) -> None:
+    """A4: tags, data quality, time zones, and DST weeks, added to `df` in place."""
+    events = fetch_df(conn, """SELECT DISTINCT (ts AT TIME ZONE %(tz)s)::date AS date, type_code
+                               FROM core.behavior_event""", {"tz": tz})
+    if not events.empty:
+        events["date"] = pd.to_datetime(events["date"])
+    for col, codes in TAG_FLAGS.items():
+        days = set(events.loc[events["type_code"].isin(codes), "date"]) if not events.empty else set()
+        df[col] = df.index.isin(list(days))
+    tagged = (set(events.loc[events["type_code"] == "alcohol", "date"]) if not events.empty else set())
+    df["tag_alcohol"] = df.index.isin(list(tagged)) | (df["alcohol_drinks"].fillna(0) > 0)
+    stress_tag = (set(events.loc[events["type_code"] == "high_stress", "date"]) if not events.empty else set())
+    df["tag_stress"] = df.index.isin(list(stress_tag)) | (df["journal_stress"].fillna(0) >= 4)
+    # F2: a sore-shoulder tag, or that day's shoulder check-in at or above the pain threshold
+    pain = fetch_df(conn, """SELECT (ts AT TIME ZONE %(tz)s)::date AS date, max(value) AS pain FROM core.behavior_event
+                             WHERE type_code = 'shoulder_pain' AND value IS NOT NULL GROUP BY 1""", {"tz": tz})
+    pain_by_day = pd.Series(pain["pain"].astype(float).to_numpy(), index=pd.to_datetime(pain["date"])) \
+        if not pain.empty else pd.Series(dtype=float)
+    df["shoulder_pain"] = pain_by_day.reindex(df.index)
+    sore = set(events.loc[events["type_code"] == "shoulder_sore", "date"]) if not events.empty else set()
+    df["tag_shoulder"] = df.index.isin(list(sore)) | (df["shoulder_pain"].fillna(0) >= prehab_params(conn)["shoulder_pain_threshold"])
+
+    df["watch_overnight"] = df["sleep_total_min"].notna() & df["hrv"].notna()
+    ok = pd.Series(True, index=df.index)
+    for col, (lo, hi) in PLAUSIBLE.items():
+        v = df[col].astype(float)
+        ok &= v.isna() | v.between(lo, hi)
+    df["sleep_plausible"] = ok.astype("boolean").where(df["sleep_total_min"].notna(), pd.NA)
+
+    home = _home_offsets(df.index, tz)
+    away = (df["tz_offset_min"].astype(float) - home).abs() >= 30
+    df["tz_change"] = away.fillna(False).astype(bool)
+    df["dst_week"] = dst_weeks(df.index, tz)
+
+
 def build_daily_features(conn: psycopg.Connection, end: date, start: date | None = None) -> int:
     """Recompute features through `end` and upsert days in [start, end]."""
     df = compute_features(conn, end)
@@ -378,7 +527,7 @@ def build_daily_features(conn: psycopg.Connection, end: date, start: date | None
     int_cols = ["wear_minutes", "sleep_score", "sleep_total_min", "sleep_midpoint_min",
                 "resting_hr", "avg_stress", "body_battery_low", "n_workouts", "days_since_game",
                 "days_since_hard", "next_game_in_days", "mood", "energy", "soreness",
-                "max_pain_activity"]
+                "max_pain_activity", "tz_offset_min", "sri_pairs_28d", "shoulder_pain", "sleep_quality"]
     rows = []
     for rec in df.to_dict("records"):
         row = {}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Annotated, Literal
 
 import psycopg
@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, model_validator
 from healthtracker.api.deps import get_conn, local_date, not_found, now_local
 from healthtracker.db import execute, fetch_all, fetch_one, insert, upsert
 from healthtracker.jsonutil import to_jsonable
+from healthtracker.planning.prehab import save_shoulder_checkin, shoulder_state
 from healthtracker.profile import load_profile
 
 router = APIRouter(prefix="/api", tags=["body"])
@@ -57,7 +58,8 @@ class JournalIn(BaseModel):
     energy: Score = None
     soreness: Score = None
     stress: Score = None
-    motivation: Score = None
+    sleep_quality: Score = None   # E2: replaces motivation in the app
+    motivation: Score = None      # kept for history; the app no longer asks
     note: str | None = None
 
 
@@ -77,7 +79,8 @@ def journal_day(day: date, conn: psycopg.Connection = Depends(get_conn)) -> dict
 
 @router.put("/journal/{day}")
 def put_journal(day: date, body: JournalIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
-    upsert(conn, "core.journal", [{"date": day, **body.model_dump()}], conflict=["date"])
+    # Only the fields sent change, so older answers (motivation) aren't wiped by a newer form.
+    upsert(conn, "core.journal", [{"date": day, **body.model_dump(exclude_unset=True)}], conflict=["date"])
     return journal_day(day, conn)
 
 
@@ -213,3 +216,56 @@ def add_event(body: EventIn, conn: psycopg.Connection = Depends(get_conn)) -> di
 def delete_event(event_id: int, conn: psycopg.Connection = Depends(get_conn)) -> dict:
     execute(conn, "DELETE FROM core.behavior_event WHERE id = %s", (event_id,))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ one-tap tags (A4)
+TAGS = ("sick", "travel", "alcohol", "high_stress", "dizzy", "dizzy_training", "hamstring_tight", "groin_tweak",
+        "shoulder_sore")
+TagCode = Literal["sick", "travel", "alcohol", "high_stress", "dizzy", "dizzy_training", "hamstring_tight", "groin_tweak",
+                  "shoulder_sore"]
+
+
+def _day_tags(conn: psycopg.Connection, day: date, tz: str) -> list[str]:
+    rows = fetch_all(conn, """SELECT DISTINCT type_code FROM core.behavior_event
+                              WHERE (ts AT TIME ZONE %s)::date = %s AND type_code = ANY(%s)""", (tz, day, list(TAGS)))
+    return sorted(r["type_code"] for r in rows)
+
+
+@router.get("/tags/{day}")
+def get_tags(day: date, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    return to_jsonable({"date": day, "tags": _day_tags(conn, day, load_profile(conn).timezone), "available": TAGS})
+
+
+class TagsIn(BaseModel):
+    tags: list[TagCode]
+
+
+@router.put("/tags/{day}")
+def put_tags(day: date, body: TagsIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Set the day's tags: one tap adds or removes one. Stored as behavior events at local noon."""
+    profile = load_profile(conn)
+    have, want = set(_day_tags(conn, day, profile.timezone)), set(body.tags)
+    if have - want:
+        execute(conn, """DELETE FROM core.behavior_event WHERE (ts AT TIME ZONE %s)::date = %s AND type_code = ANY(%s)""",
+                (profile.timezone, day, sorted(have - want)))
+    noon = datetime.combine(day, time(12), profile.tz)
+    for code in sorted(want - have):
+        insert(conn, "core.behavior_event", {"ts": noon, "type_code": code, "note": "tag"}, returning=None)
+    return get_tags(day, conn)
+
+
+# ------------------------------------------------------------------ shoulder check-in (F2)
+class ShoulderIn(BaseModel):
+    pain: int = Field(ge=0, le=10)
+
+
+@router.get("/shoulder/{day}")
+def get_shoulder(day: date, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Whether the shoulders are flagged and today's 0-10 check-in, shown on Today while flagged."""
+    return to_jsonable(shoulder_state(conn, day, load_profile(conn).timezone))
+
+
+@router.put("/shoulder/{day}")
+def put_shoulder(day: date, body: ShoulderIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    save_shoulder_checkin(conn, day, body.pain, load_profile(conn))
+    return get_shoulder(day, conn)

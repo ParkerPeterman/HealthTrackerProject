@@ -6,6 +6,7 @@ import logging
 from datetime import date, datetime
 from datetime import date as Date
 from typing import Literal
+from uuid import UUID
 
 import httpx
 import psycopg
@@ -163,6 +164,7 @@ class EntryIn(BaseModel):
     meal: Meal | None = None
     logged_ts: datetime | None = None
     date: Date | None = None
+    client_uuid: UUID | None = None  # J2: set by the app's offline queue; a replay returns the same entry
 
 
 class EntryUpdate(BaseModel):
@@ -181,7 +183,10 @@ def _entry_values(conn: psycopg.Connection, body: EntryIn) -> dict:
 def add_entry(body: EntryIn, conn: psycopg.Connection = Depends(get_conn)) -> dict:
     if not fetch_one(conn, "SELECT 1 FROM core.food_catalog WHERE id = %s", (body.catalog_id,)):
         raise not_found("unknown food")
-    eid = insert(conn, "core.food_entry", _entry_values(conn, body))
+    if body.client_uuid and (seen := fetch_one(conn, "SELECT id FROM core.food_entry WHERE client_uuid = %s",
+                                               (body.client_uuid,))):
+        return {"id": seen["id"], "replayed": True}
+    eid = insert(conn, "core.food_entry", {**_entry_values(conn, body), "client_uuid": body.client_uuid})
     return {"id": eid}
 
 

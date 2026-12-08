@@ -18,8 +18,10 @@ x-python: &python
   volumes:
     - ./secrets/garmin:/secrets/garmin
     - ./data/inbox:/data/inbox
+    - ./data/apk:/data/apk:ro          # J6: the app's signed APK, served at /downloads/
   environment:
     GARMIN_TOKENSTORE: /secrets/garmin
+    APK_DIR: /data/apk
   depends_on:
     db:
       condition: service_healthy

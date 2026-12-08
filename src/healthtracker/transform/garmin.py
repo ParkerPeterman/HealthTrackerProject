@@ -7,6 +7,7 @@ defensive because the API is unofficial and fields come and go.
 
 from __future__ import annotations
 
+import logging
 import statistics
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -116,6 +117,12 @@ def parse_sleep(payload: dict, for_date: date, hrv_payload: dict | None = None) 
         return None
     hrv_summary = (hrv_payload or {}).get("hrvSummary") or {}
     cal = dto.get("calendarDate")
+    # Garmin's "Local" timestamps are the wall clock written as if it were UTC: the difference
+    # is the device's UTC offset that night.
+    local, gmt = _num(dto.get("sleepStartTimestampLocal")), _num(dto.get("sleepStartTimestampGMT"))
+    offset = int(round((local - gmt) / 60000)) if local is not None and gmt is not None else None
+    if offset is not None and not -14 * 60 <= offset <= 14 * 60:
+        offset = None
     return {
         "date": date.fromisoformat(cal) if cal else for_date,
         "sleep_start": ms_to_ts(dto.get("sleepStartTimestampGMT")),
@@ -131,6 +138,7 @@ def parse_sleep(payload: dict, for_date: date, hrv_payload: dict | None = None) 
         "resting_hr": _int(payload.get("restingHeartRate")),
         "avg_spo2": _num(dto.get("averageSpO2Value")),
         "avg_resp_rate": _num(dto.get("averageRespirationValue")),
+        "tz_offset_min": offset,
         "source": "garmin",
     }
 
@@ -202,7 +210,15 @@ def parse_activity(item: dict, detail: dict | None = None) -> dict:
         "rpe": rpe,
         "rpe_source": "garmin" if rpe else None,
         "feel": feel,
+        # Start point to 0.1 degree (about 11 km), only for the weather lookup; tracks are never kept.
+        "start_lat": _round1(item.get("startLatitude")),
+        "start_lon": _round1(item.get("startLongitude")),
     }
+
+
+def _round1(v: Any) -> float | None:
+    f = _num(v)
+    return None if f is None else round(f, 1)
 
 
 def parse_splits(payload: dict) -> list[dict]:
@@ -312,15 +328,28 @@ def load_fit(conn: psycopg.Connection, start: date | None, end: date | None) -> 
                 conn, "SELECT id FROM core.workout WHERE source='garmin' AND source_id=%s",
                 (row["source_id"],))["id"]
             n += 1
-        samples = [(wid, datetime.fromisoformat(ts), hr, spd) for ts, hr, spd in p.get("records") or []]
+        per_leg = (sess.get("sport") or "running") == "running"  # FIT running cadence counts one foot
+        samples = [record_row(wid, rec, per_leg) for rec in p.get("records") or []]
         with conn.cursor() as cur:
             cur.executemany(
-                """INSERT INTO core.hr_sample (workout_id, ts, hr, speed_mps) VALUES (%s,%s,%s,%s)
-                   ON CONFLICT (workout_id, ts) DO NOTHING""",
+                """INSERT INTO core.hr_sample (workout_id, ts, hr, speed_mps, cadence_spm, altitude_m)
+                   VALUES (%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (workout_id, ts) DO UPDATE SET hr = EXCLUDED.hr, speed_mps = EXCLUDED.speed_mps,
+                       cadence_spm = coalesce(EXCLUDED.cadence_spm, core.hr_sample.cadence_spm),
+                       altitude_m = coalesce(EXCLUDED.altitude_m, core.hr_sample.altitude_m)""",
                 samples,
             )
         n += len(samples)
     return n
+
+
+def record_row(workout_id: int, rec: list, per_leg_cadence: bool) -> tuple:
+    """A FIT record [ts, hr, speed, cadence?, altitude?] -> an hr_sample row (cadence in steps/min)."""
+    ts, hr, spd = rec[0], rec[1], rec[2]
+    cad = rec[3] if len(rec) > 3 else None
+    alt = rec[4] if len(rec) > 4 else None
+    spm = None if cad is None else int(round(cad * 2 if per_leg_cadence else cad))
+    return (workout_id, datetime.fromisoformat(ts), hr, spd, spm, alt)
 
 
 def resolve_overlaps(conn: psycopg.Connection, since: date | None = None) -> int:
@@ -395,4 +424,11 @@ def load_all(conn: psycopg.Connection, start: date | None = None, end: date | No
     n += load_activities(conn, start, end)
     n += load_fit(conn, start - timedelta(days=1) if start else None, end + timedelta(days=1) if end else None)
     n += resolve_overlaps(conn, start)
+    from healthtracker.transform.intraday import load_intraday
+
+    try:
+        with conn.transaction():  # I2 fails soft: a bad intraday payload never stops the daily load
+            n += load_intraday(conn, start, end)
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("intraday load failed")
     return n

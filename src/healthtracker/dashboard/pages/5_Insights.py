@@ -13,11 +13,14 @@ c.setup("Insights")
 st.title("Insights")
 st.caption("A finding is **supported** only with ≥20 days per group, BH-adjusted p < 0.05, a 95% CI that excludes "
            "zero under HAC errors and a block bootstrap, an effect ≥ 0.2 SD, and replication in later data. "
-           "Controls: day of week, prior night's sleep, training load.")
+           "Controls: day of week, prior night's sleep, training load. Confidence words are fixed: under 0.6 "
+           "*too early to tell*, 0.6-0.8 *possibly*, 0.8-0.95 *likely*, 0.95 or more *very likely* (the probability "
+           "that the effect's direction is right).")
 
 rows = c.query("""SELECT h.id, h.exposure, h.outcome, h.lag_days, h.status AS hyp_status, i.status, i.summary,
                          i.effect_size, i.ci_low, i.ci_high, i.p_value, i.p_adjusted, i.n_exposed, i.n_unexposed,
-                         i.replicated, i.computed_at, i.window_start, i.window_end
+                         i.replicated, i.computed_at, i.window_start, i.window_end,
+                         i.confidence, i.probability, i.record->>'text' AS claim
                   FROM analytics.hypothesis h
                   LEFT JOIN LATERAL (SELECT * FROM analytics.insight x WHERE x.hypothesis_id = h.id
                                      ORDER BY computed_at DESC LIMIT 1) i ON true
@@ -69,6 +72,56 @@ table = rows[["finding", "status", "n_exposed", "n_unexposed", "effect_size", "c
               "replicated", "summary"]].sort_values(["status", "p_adjusted"], na_position="last")
 st.dataframe(table, hide_index=True, width="stretch",
              column_config={"summary": st.column_config.TextColumn(width="large")})
+
+st.subheader("Bayesian estimates (B1, shadow)")
+est = c.query("""SELECT h.exposure, h.outcome, h.lag_days, e.kind, e.n_days, e.estimate, e.lo80, e.hi80, e.lo95, e.hi95,
+                        e.p_direction, e.swc, e.p_meaningful, e.days_to_80, e.rho, e.prior_mean, e.prior_sd,
+                        e.prior_source
+                 FROM analytics.effect_estimate e JOIN analytics.hypothesis h ON h.id = e.hypothesis_id
+                 WHERE e.computed_on = (SELECT max(computed_on) FROM analytics.effect_estimate)
+                 ORDER BY e.p_meaningful DESC NULLS LAST""")
+if est.empty:
+    c.empty_state("No Bayesian estimates yet (the weekly job computes them).")
+else:
+    st.caption("Shadow mode: computed weekly next to the tests above, not used for advice until COMP_BAYES_EFFECTS "
+               "is turned on. p_meaningful is P(|effect| > the smallest worthwhile change); days_to_80 is how many "
+               "more days until it would reach 0.8 if the estimate holds. Doses are per unit.")
+    st.dataframe(est, hide_index=True, width="stretch")
+
+st.subheader("Sleep drivers (E3, shadow)")
+drv = c.query("""SELECT outcome, exposure, n_days, estimate, lo80, hi80, p_direction, p_meaningful, prior_source
+                 FROM analytics.sleep_driver WHERE computed_on = (SELECT max(computed_on) FROM analytics.sleep_driver)
+                 ORDER BY outcome, p_meaningful DESC""")
+if drv.empty:
+    c.empty_state("No sleep drivers model yet (needs about 30 complete food-log days).")
+else:
+    st.caption("One model per sleep outcome with every exposure in it, so effects aren't double-counted. Estimates "
+               "are per unit of exposure (drinks, mg, hours, load units); travel is per travel day.")
+    st.dataframe(drv, hide_index=True, width="stretch")
+
+st.subheader("This week's ranking (C1-C4, shadow)")
+wk = c.query("""SELECT kind, text, p, novelty, actionability, priority, recency, moved, score, shown, rating
+                FROM analytics.weekly_insight WHERE week_start = (SELECT max(week_start) FROM analytics.weekly_insight)
+                ORDER BY shown DESC, score DESC LIMIT 15""")
+if wk.empty:
+    c.empty_state("No ranked insights yet (the weekly job ranks them).")
+else:
+    st.caption("score = P(meaningful) x novelty x actionability x priority + recency. At most three are shown; one "
+               "shown before returns only when it moved by its smallest worthwhile change or its confidence word "
+               "changed. Ratings: target at least half 'new to me'.")
+    st.dataframe(wk, hide_index=True, width="stretch", column_config={"text": st.column_config.TextColumn(width="large")})
+
+st.subheader("Exploratory screen (B6)")
+scr = c.query("""SELECT exposure, outcome, lag_days, n_days, estimate, lo80, hi80, p_meaningful, known, candidate
+                 FROM analytics.screen_result WHERE flagged
+                   AND computed_on = (SELECT max(computed_on) FROM analytics.screen_result)
+                 ORDER BY p_meaningful DESC LIMIT 25""")
+if scr.empty:
+    c.empty_state("Nothing stands out in the exploratory screen yet.")
+else:
+    st.caption("*Exploratory*: every exposure x outcome x lag (0-3 days) under strong shrinkage; these stood out "
+               "anyway. They can become self-experiments, never rules. 'candidate' means a block design can test it.")
+    st.dataframe(scr, hide_index=True, width="stretch")
 
 st.subheader("Self-experiments")
 exp = c.query("""SELECT e.id, h.exposure, h.outcome, e.design, e.start_date, e.end_date, e.status, e.result_summary

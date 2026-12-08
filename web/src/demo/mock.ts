@@ -6,7 +6,9 @@
 import {
   ApiError, type Action, type Exercise, type Experiment, type Food, type FoodEntry, type Hypothesis, type Injury,
   type Journal, type LiftSet, type Meal, type Planned, type Profile, type Proposals, type Recommendation,
-  type Goal, type GoalProgress, type Rule, type SavedMeal, type Target, type TargetProposal, type Workout,
+  type Goal, type GoalProgress, type PerfTest, type Rule, type SavedMeal, type Target, type TargetProposal, type TestKey,
+  type TagCode, type TestProtocol, type TestsData, type Workout, type ZonesData, type LibraryData, type LibrarySession,
+  type ShoulderState, type LiftSuggestion, type BriefingBasis, type BriefingSection,
 } from "../api";
 import { addDays, isoDate, parseIso } from "../dates";
 
@@ -37,7 +39,7 @@ const water: { id: number; ts: string; ml: number }[] = [
 let profile: Profile = {
   birth_date: "1996-04-12", sex: "male", height_cm: 183, timezone: "America/Chicago", ref_hr_bpm: 145,
   display_units: "imperial",
-  training_prefs: { runs_per_week: 3, lifts_per_week: 2, min_rest_days: 1, long_run_day: "sun", generate_plan: true },
+  training_prefs: { generate_plan: true, main_days: ["mon", "tue", "wed", "thu"], day_minutes: 120, bonus_days: true, bonus_minutes: 45 },
   notes: null,
 };
 
@@ -223,6 +225,13 @@ const planned: Planned[] = [
   P(11, "game", "ultimate", 90, 8, "league game", null, "manual"),
   P(12, "moderate", "run", 80, 4, "long run"),
 ];
+Object.assign(planned[3], { session_code: "strength_upper", addons: ["shoulder_bands"], notes: "Upper-body push and pull",
+  addon_names: ["Rotator cuff and scapular work"] });
+Object.assign(planned[6], { session_code: "vo2_3x3", notes: "VO2 intervals 3 x 3 min", planned_rpe: 8, planned_duration_min: 40, key: true,
+  reason: { slot: "vo2", phase: "base", key: true, why: "One VO2 session a week, building from 3 x 3 to 4 x 4",
+    day: "as planned", changes: [], swaps: [], progression: "VO2 level 1 of 4: starting at 3 x 3" } });
+Object.assign(planned[3], { reason: { slot: "upper", phase: "base", key: false, day: "as planned", changes: [], swaps: [],
+  why: "Upper-body push and pull, plus rotator cuff and scapular work" } });
 
 // ------------------------------------------------------------------ body
 const injuries: Injury[] = [
@@ -250,7 +259,7 @@ const injuries: Injury[] = [
 const journal: Journal[] = Array.from({ length: 14 }, (_, i) => {
   const d = day(-1 - i);
   const v = (b: number) => Math.max(1, Math.min(5, Math.round(b + jitter(1.1))));
-  return { date: d, energy: v(3.6), mood: v(3.9), soreness: v(i === 0 ? 3.4 : 2.3), stress: v(2.4), motivation: v(3.8),
+  return { date: d, energy: v(3.6), mood: v(3.9), soreness: v(i === 0 ? 3.4 : 2.3), stress: v(2.4), motivation: null, sleep_quality: v(3.7),
     note: i === 3 ? "Slept badly, neighbours" : null };
 });
 
@@ -279,7 +288,20 @@ const RULES: [string, string, string, string, number, Rule["status"]][] = [
   ["INJ_SEE_PROFESSIONAL", "injury", "Swelling, cannot bear weight, or pain worsening over a week: see a professional", "safety", 0, "active"],
   ["TRAIN_LIFT_PLATEAU", "training", "Estimated 1RM on a main lift flat for several weeks", "heuristic", 21, "shadow"],
   ["SLEEP_CAFFEINE_CUTOFF", "sleep", "Last caffeine later than cutoff (activate only once my data supports it)", "personal_validated", 60, "shadow"],
+  ["COMP_SLEEP_REGULARITY", "analysis", "Show sleep regularity (SRI, midpoint spread, weekend gap) in coaching (E1)", "research", 14, "active"],
+  ["COMP_HRV_BANDS", "analysis", "Show HRV and resting-HR normal bands in coaching (A2)", "research", 28, "shadow"],
+  ["COMP_INSIGHT_RANKING", "analysis", "Ranked weekly insights (1-3) in coaching and the app (C1-C4)", "heuristic", 30, "shadow"],
+  ["COMP_READINESS_V2", "analysis", "Learned readiness weights replace v1 once they predict sessions better (G1 v2)", "research", 90, "shadow"],
 ];
+// Section 14: when the brief switches each shadow part on (what `healthtracker components` prints).
+const SWITCH_SCHEDULE: Record<string, NonNullable<Rule["schedule"]>> = {
+  COMP_SLEEP_REGULARITY: { planned_on: day(-25), note: "E1, live from the start", due: false, evidence: null, gate_met: true },
+  COMP_HRV_BANDS: { planned_on: day(-2), note: "A2 bands, about Dec 1", due: true, gate_met: true,
+    evidence: "1 of 7 days the HRV band and the old z-score disagreed" },
+  COMP_INSIGHT_RANKING: { planned_on: day(34), note: "C1-C4 at the VO2 build", due: false, evidence: null, gate_met: true },
+  COMP_READINESS_V2: { planned_on: null, note: "G1 v2 once it predicts sessions better than v1", due: false, gate_met: false,
+    evidence: "latest model: not enough session days yet" },
+};
 const PARAMS: [string, string, number, number, number][] = [
   ["NUTR_PROTEIN_LOW", "min_g_per_kg", 1.4, 1.2, 2.2], ["NUTR_CALORIE_DRIFT", "max_pct_from_goal", 10, 5, 20],
   ["NUTR_CALORIE_DRIFT", "min_logged_days", 5, 4, 7], ["TRAIN_POST_GAME", "hard_rpe_threshold", 7, 6, 9],
@@ -304,6 +326,7 @@ const rules: Rule[] = RULES.map(([rule_id, domain, description, evidence_level, 
     parameters: PARAMS.filter((x) => x[0] === rule_id).map(([, name, value, min_allowed, max_allowed]) => ({
       name, value, default_value: value, min_allowed, max_allowed,
     })),
+    schedule: SWITCH_SCHEDULE[rule_id] ?? null,
   };
 });
 
@@ -381,10 +404,53 @@ const mkAction = (i: number, d: string, graded: boolean): Action => {
     actual_value: graded ? r1(metric === "max_rpe" ? (followed ? 5 : 7) : metric === "sleep_total_min" ? 400 + jitter(40) : 1.3 + jitter(0.3)) : null,
     outcome_delta: graded ? r1(jitter(0.6)) : null };
 };
+// K1-K3: the detailed briefing, every sentence citing the observations and actions behind it.
+const ob = (id: string, text: string, values: Record<string, unknown> = {}): BriefingBasis =>
+  ({ id, kind: "observation", text, values });
+const ac = (id: string, text: string): BriefingBasis => ({ id, kind: "action", text, values: {} });
+const B = {
+  hrv: ob("rec.hrv", "HRV last night was 61 ms, 0.4 SD above your 30-day baseline.", { hrv_ms: 61, hrv_vs_baseline_sd: 0.4 }),
+  rhr: ob("rec.rhr", "Resting HR was 48 bpm, 0.3 SD below baseline.", { resting_hr_bpm: 48, resting_hr_vs_baseline_sd: -0.3 }),
+  sleep: ob("rec.sleep", "Sleep last night was 7h32 (score 82), 14 min more than the 14-day mean of 7h18.",
+    { sleep: "7h32", sleep_score: 82, vs_mean_min: 14 }),
+  bed: ob("rec.bedtime", "Bedtime was 23:05, about the usual time (23:10).", { bedtime: "23:05", usual: "23:10" }),
+  near: ob("near.recov_high_load_low_hrv", "Close to a flag (High load followed by low HRV), not raised: yesterday's load vs usual 1.4 SD (met); HRV vs 30-day baseline -0.8 SD (flags at or under -1.0 SD).",
+    { rule: "RECOV_HIGH_LOAD_LOW_HRV" }),
+  game: ob("train.yesterday_1", "Yesterday: game, 85 min at RPE 8 (planned 8), load 204.", { minutes: 85, rpe: 8, load: 204 }),
+  phase: ob("train.phase", "This is week 3 of the base phase.", { phase: "base", week: 3 }),
+  plan: ob("train.today_1", "Planned today: Easy run, 30 min at RPE 3. Purpose: easy aerobic volume.", { minutes: 30, rpe: 3 }),
+  easy: ac("act_1", "Keep today easy: nothing above RPE 6, since you played a game (RPE 8) yesterday"),
+  food: ob("nut.yesterday", "Yesterday: 2715 kcal (within the 2700-3000 kcal target) and 108 g protein (1.3 g/kg, target 1.4+ g/kg).",
+    { kcal: 2715, protein_g: 108, protein_g_per_kg: 1.3 }),
+  log: ob("nut.logging", "Food was logged completely on 6 of the last 7 days.", { complete_days: 6, of: 7 }),
+  prot: ac("act_2", "Add a protein-rich snack today: yesterday was 1.3 g/kg, under your 1.4 g/kg target"),
+  learn: ob("learn.1", "After nights under 7 h, next-day energy is about 0.6 points lower (likely).", { confidence: "likely" }),
+};
+const BRIEFING: BriefingSection[] = [
+  { section: "recovery", title: "Recovery", source: "llm", sentences: [
+    { text: "Your HRV was 61 ms last night, 0.4 SD above your baseline, and resting HR was 48 bpm.", basis: [B.hrv, B.rhr] },
+    { text: "You slept 7h32 with a score of 82, 14 min more than your 14-day mean, and went to bed about the usual time.", basis: [B.sleep, B.bed] },
+    { text: "The high-load, low-HRV flag wasn't raised: HRV sat at -0.8 SD against a flag at -1.0 SD.", basis: [B.near] },
+  ] },
+  { section: "training", title: "Training", source: "llm", sentences: [
+    { text: "Yesterday's game ran 85 min at RPE 8, as planned, for a load of 204.", basis: [B.game] },
+    { text: "You're in week 3 of the base phase, with an easy 30 min run planned for aerobic volume.", basis: [B.phase, B.plan] },
+    { text: "Keep today easy, nothing above RPE 6, since you played a game yesterday.", basis: [B.easy] },
+  ] },
+  { section: "nutrition", title: "Nutrition", source: "llm", sentences: [
+    { text: "Yesterday came to 2715 kcal, inside the 2700-3000 target, with 108 g of protein (1.3 g/kg).", basis: [B.food] },
+    { text: "Add a protein-rich snack today to get back over your 1.4 g/kg target.", basis: [B.prot, B.food] },
+    { text: "Food was logged completely on 6 of the last 7 days.", basis: [B.log] },
+  ] },
+  { section: "outlook", title: "Outlook", source: "llm", sentences: [
+    { text: "After nights under 7 h, your next-day energy is about 0.6 points lower (likely).", basis: [B.learn] },
+  ] },
+];
 const todayRec: Recommendation = {
   id: 900, date: TODAY, kind: "daily", rendered_text: TODAY_TEXT, rating: null, output_check: "passed", llm_model: "qwen3:14b",
   actions: [mkAction(0, TODAY, false), mkAction(1, TODAY, false)],
   flags: [{ rule_id: "TRAIN_POST_GAME", domain: "training", severity: 2, description: "Game or hard session yesterday" }],
+  briefing: BRIEFING,
 };
 const recommendations: Recommendation[] = [todayRec, ...Array.from({ length: 12 }, (_, i) => {
   const d = day(-1 - i);
@@ -397,9 +463,11 @@ const recommendations: Recommendation[] = [todayRec, ...Array.from({ length: 12 
 
 const STATUS = {
   recovery: { hrv_ms: 61, hrv_vs_baseline_sd: 0.4, hrv_30d_avg_ms: 58, resting_hr_bpm: 48, resting_hr_vs_baseline_sd: -0.6,
-    sleep_last_night: "7h32", sleep_score: 82 },
+    sleep_last_night: "7h32", sleep_score: 82, hrv_7d_ms: 59, hrv_cv_7d_pct: 2.3, resting_hr_7d_bpm: 48,
+    baseline_learning_days: 21 },
   training: { load_yesterday: 744, load_7d: 2310, weekly_avg_load_28d: 2480, acute_chronic_ratio: 0.93, days_since_game: 1,
-    next_game_in_days: 4, run_mi_7d: 11.4, vo2max: 52.1 },
+    next_game_in_days: 4, run_mi_7d: 11.4, vo2max: 52.1,
+    internal_load_7d: 980, internal_load_change_vs_prior_week_pct: 6, chronic_internal_load_per_week: 940 },
   nutrition_yesterday: { kcal: 2715, protein_g: 108, protein_g_per_kg: 1.3, carbs_g: 331, fat_g: 92, fiber_g: 29,
     caffeine_mg: 200, last_caffeine: "8 am", alcohol_drinks: 2.4 },
 };
@@ -550,7 +618,19 @@ function foodDay(date: string) {
 }
 
 function workoutView(w: Workout): Workout {
-  return { ...w, n_sets: (w.sets ?? []).filter((s) => !s.is_warmup).length };
+  const min = w.duration_s / 60;
+  const hard = (w.rpe ?? 0) >= 7;
+  const features: Workout["features"] = w.sport === "run" ? {
+    session_type: hard ? "tempo" : min >= 75 ? "long" : "easy", type_source: "hr", hr_source: "samples",
+    low_min: r1(min * (hard ? 0.45 : 0.9)), mid_min: r1(min * (hard ? 0.4 : 0.1)), high_min: r1(min * (hard ? 0.15 : 0)),
+    tid_method: "hr", pace_at_ref_hr_s_km: 331, gap_s_km: hard ? 296 : 334, decoupling_pct: min >= 40 && !hard ? 3.2 : null,
+    hr_drift_pct: min >= 40 && !hard ? 2.6 : null, plyo_contacts: null, sprint_m: null,
+  } : w.is_game ? {
+    session_type: "game", type_source: "logged", hr_source: "none", low_min: 0, mid_min: 0, high_min: r1(min),
+    tid_method: "session_rpe", pace_at_ref_hr_s_km: null, gap_s_km: null, decoupling_pct: null, hr_drift_pct: null,
+    plyo_contacts: null, sprint_m: null,
+  } : null;
+  return { ...w, n_sets: (w.sets ?? []).filter((s) => !s.is_warmup).length, features };
 }
 
 function exerciseList(): Exercise[] {
@@ -691,6 +771,10 @@ const routes: [string, RegExp, Handler][] = [
       ["food_log_complete", "Complete food log", "day", "higher", "daily", ["habit"], null],
       ["training_day", "Train", "day", "higher", "daily", ["habit"], null],
       ["alcohol_drinks", "Alcohol", "drinks", "lower", "daily", ["habit"], null],
+      ["sprint_10m_s", "10 m sprint", "s", "lower", "level", ["performance"], 1.87],
+      ["sprint_30m_s", "30 m sprint", "s", "lower", "level", ["performance"], 4.38],
+      ["cmj_cm", "Vertical jump", "cm", "higher", "level", ["performance"], 48.5],
+      ["broad_jump_cm", "Broad jump", "cm", "higher", "level", ["performance"], 249],
     ].map(([key, label, unit, better, kind, goal_types, current]) => ({ key, label, unit, better, kind, goal_types, current })),
     lifts: exercises.filter((e) => e.is_main_lift).map((e) => ({ id: e.id, name: e.name, best_e1rm_kg: bestE1rm(e.id) })),
   })],
@@ -936,6 +1020,244 @@ const routes: [string, RegExp, Handler][] = [
   ["PUT", /^\/planned\/(\d+)$/, (m, _q, b) => { Object.assign(byId(planned, m[1]), b, { origin: "manual" }); return OK; }],
   ["DELETE", /^\/planned\/(\d+)$/, (m) => remove(planned, m[1])],
 ];
+
+// ------------------------------------------------------------------ performance tests (A8)
+const PROTOCOLS: TestProtocol[] = [
+  { key: "max_hr", label: "Max HR", unit: "bpm", better: null, every_days: 365, best_of: 1,
+    how: "After a warm-up, run 3 × 3 minutes hard uphill, finishing the last one all-out. Use a chest strap if you have one." },
+  { key: "time_trial_5k", label: "5 km time trial", unit: "s", better: "lower", every_days: 49, best_of: 1,
+    how: "5 km on a flat route or track after a warm-up, same route each time." },
+  { key: "sprint_10m", label: "10 m sprint", unit: "s", better: "lower", every_days: 28, best_of: 3,
+    how: "Time it with phone slow-motion video or a partner. Same surface and warm-up each time; best of 3." },
+  { key: "sprint_30m", label: "30 m sprint", unit: "s", better: "lower", every_days: 28, best_of: 3,
+    how: "Time it with phone slow-motion video or a partner. Same surface and warm-up each time; best of 3." },
+  { key: "cmj", label: "Countermovement jump", unit: "cm", better: "higher", every_days: 28, best_of: 3,
+    how: "Jump height from a phone video app (flight time) or a wall vertical reach; best of 3." },
+  { key: "broad_jump", label: "Standing broad jump", unit: "cm", better: "higher", every_days: 28, best_of: 3,
+    how: "Two-foot take-off, stick the landing, measure to the back heel; best of 3." },
+  { key: "vo2max_garmin", label: "VO2 max (Garmin)", unit: "ml/kg/min", better: "higher", every_days: null, best_of: 1, automatic: true,
+    how: "Estimated automatically from outdoor runs; set your confirmed max HR in Garmin Connect." },
+];
+const T = (offset: number, test: TestKey, value: number, unit: PerfTest["unit"], trials: number[] | null = null,
+           extra: Partial<PerfTest> = {}): PerfTest => ({
+  id: newId(), date: day(offset), test, value, unit, trials, chest_strap: false, method: null, conditions: null,
+  workout_id: null, notes: null, ...extra,
+});
+const perfTests: PerfTest[] = [
+  T(-26, "max_hr", 197, "bpm", null, { chest_strap: true, method: "chest strap" }),
+  T(-30, "sprint_10m", 1.9, "s", [1.93, 1.9, 1.92]), T(-30, "sprint_30m", 4.42, "s", [4.45, 4.42, 4.47]),
+  T(-30, "cmj", 47, "cm", [45.5, 47, 46]), T(-30, "broad_jump", 244, "cm", [240, 244, 241]),
+  T(-2, "sprint_10m", 1.87, "s", [1.89, 1.87, 1.88]), T(-2, "sprint_30m", 4.38, "s", [4.4, 4.38, 4.41]),
+  T(-2, "cmj", 48.5, "cm", [48.5, 47, 48]), T(-2, "broad_jump", 249, "cm", [246, 249, 247]),
+  T(-37, "time_trial_5k", 1312, "s", null, { conditions: "track, 9 °C" }),
+];
+function testsView(): TestsData {
+  const summary = {} as TestsData["summary"];
+  for (const p of PROTOCOLS) {
+    if (p.automatic) continue;
+    const key = p.key as TestKey;
+    const mine = perfTests.filter((t) => t.test === key).sort((a, b) => a.date.localeCompare(b.date));
+    const last = mine.at(-1) ?? null;
+    const values = mine.map((t) => t.value);
+    const best = !values.length || !p.better ? null : p.better === "lower" ? Math.min(...values) : Math.max(...values);
+    const due = p.every_days == null ? null : last ? addDays(last.date, p.every_days) : TODAY;
+    summary[key] = { last, best, count: mine.length, due, overdue: due != null && due <= TODAY };
+  }
+  return { tests: [...perfTests].sort((a, b) => b.date.localeCompare(a.date)), summary, protocols: PROTOCOLS,
+    when: "Test when rested, on a Monday or Tuesday, never right after a travel weekend." };
+}
+routes.push(
+  ["GET", /^\/tests$/, () => testsView()],
+  ["POST", /^\/tests$/, (_m, _q, b) => {
+    const p = PROTOCOLS.find((x) => x.key === b.test)!;
+    const trials: number[] | null = b.trials ?? null;
+    const value = trials?.length ? (p.better === "lower" ? Math.min(...trials) : Math.max(...trials)) : b.value;
+    const t = T(0, b.test, value, p.unit as PerfTest["unit"], trials, { date: b.date ?? TODAY, chest_strap: !!b.chest_strap,
+      method: b.method ?? null, notes: b.notes ?? null });
+    perfTests.push(t);
+    return t;
+  }],
+  ["DELETE", /^\/tests\/(\d+)$/, (m) => remove(perfTests, m[1])],
+);
+
+// ------------------------------------------------------------------ heart-rate zones (D3)
+const zoneRows: ZonesData["history"] = [
+  { version: 2, max_hr: 197, source: "field_test", confirmed: true, valid_from: day(-26), note: "max HR test with a chest strap" },
+  { version: 1, max_hr: 205, source: "self_report", confirmed: false, valid_from: day(-60), note: "entered in settings" },
+];
+function zonesView(): ZonesData {
+  const z = zoneRows[0];
+  const rest = 48;
+  const pct = [50, 60, 70, 80, 90, 100];
+  const bpm = (p: number) => Math.round((z.max_hr * p) / 100);
+  const hrr = (p: number) => Math.round(rest + ((z.max_hr - rest) * p) / 100);
+  return {
+    current: {
+      ...z, resting_hr: rest,
+      five: [1, 2, 3, 4, 5].map((k) => ({ zone: k, pct_max: [pct[k - 1], pct[k]] as [number, number],
+        bpm: [bpm(pct[k - 1]), bpm(pct[k])] as [number, number], hrr_bpm: [hrr(pct[k - 1]), hrr(pct[k])] as [number, number] })),
+      three: [{ zone: 1, label: "easy", bpm: [null, bpm(80) - 1] }, { zone: 2, label: "moderate", bpm: [bpm(80), bpm(88) - 1] },
+        { zone: 3, label: "hard", bpm: [bpm(88), null] }],
+      vo2_target_bpm: [bpm(90), bpm(95)],
+    },
+    history: zoneRows,
+  };
+}
+routes.push(
+  ["GET", /^\/zones$/, () => zonesView()],
+  ["POST", /^\/zones$/, (_m, _q, b) => {
+    zoneRows.unshift({ version: zoneRows[0].version + 1, max_hr: b.max_hr, source: b.source ?? "self_report", confirmed: false,
+      valid_from: TODAY, note: "entered in settings" });
+    return zonesView();
+  }],
+);
+
+// ------------------------------------------------------------------ one-tap tags (A4)
+const TAGS: TagCode[] = ["sick", "travel", "alcohol", "high_stress", "dizzy", "dizzy_training", "hamstring_tight", "groin_tweak",
+  "shoulder_sore"];
+const dayTags = new Map<string, TagCode[]>([[day(-1), ["alcohol"]]]);
+routes.push(
+  ["GET", /^\/tags\/([\d-]+)$/, (m) => ({ date: m[1], tags: dayTags.get(m[1]) ?? [], available: TAGS })],
+  ["PUT", /^\/tags\/([\d-]+)$/, (m, _q, b) => {
+    dayTags.set(m[1], b.tags);
+    return { date: m[1], tags: b.tags, available: TAGS };
+  }],
+);
+
+// ------------------------------------------------------------------ shoulders and the session library (F2)
+const shoulderPain = new Map<string, number>();
+function shoulderView(d: string): ShoulderState {
+  const week = Array.from({ length: 7 }, (_, k) => addDays(d, -k));
+  const sore = week.filter((x) => dayTags.get(x)?.includes("shoulder_sore") || (shoulderPain.get(x) ?? 0) >= 3);
+  const last = sore.sort().at(-1);
+  const lowAfter = last ? week.filter((x) => x > last && (shoulderPain.get(x) ?? 99) < 3).length : 0;
+  const flagged = !!last && lowAfter < 2;
+  const pain = shoulderPain.get(d) ?? null;
+  return { flagged, source: last ? "tag" : null, since: sore[0], pain_today: pain, checkin_needed: flagged && pain == null };
+}
+const LIB: Omit<LibrarySession, "changes" | "fits" | "reasons" | "expected_load" | "hr_target">[] = [
+  { code: "vo2_3x3", name: "VO2 intervals 3 x 3 min", category: "endurance", purpose: "Raise VO2 max: first step toward 4 x 4",
+    sport: "run", plan_type: "hard", hard: true, addon: false, target: "Hard: 90-95% of max HR", rpe: 8, duration_min_lo: 40,
+    duration_min_hi: 45, structure: "15 min easy, 3 x 3 min hard with 3 min jogging at about 70% between, 10 min easy. Wrist HR lags: steer the first minute of each rep by effort or pace and use HR only from minute 2 on.",
+    equipment: [], travel_ok: false, phases: null, progression_group: "vo2", level: 1, source_ref: "Helgerud et al. 2007; Hov et al. 2023", exercises: [] },
+  { code: "easy_run", name: "Easy run", category: "endurance", purpose: "Aerobic volume without fatigue", sport: "run",
+    plan_type: "easy", hard: false, addon: false, target: "Easy: zone 1-2, able to talk in full sentences", rpe: 3,
+    duration_min_lo: 30, duration_min_hi: 45, structure: "Relaxed pace the whole way. If HR drifts above zone 2, slow down or walk briefly.",
+    equipment: [], travel_ok: true, phases: null, progression_group: null, level: null, source_ref: null, exercises: [] },
+  { code: "strength_upper", name: "Upper-body push and pull", category: "strength", purpose: "Balanced upper-body strength",
+    sport: "strength", plan_type: "strength", hard: false, addon: false, target: "Moderate: 2 reps in reserve", rpe: 6,
+    duration_min_lo: 40, duration_min_hi: 50, structure: "Alternate push and pull. Overhead pressing becomes landmine pressing while the shoulders are sore.",
+    equipment: ["barbell"], travel_ok: false, phases: null, progression_group: null, level: null, source_ref: null,
+    exercises: [{ exercise: "Bench press", sets: 3, reps: "5-8" }, { exercise: "Overhead press", sets: 3, reps: "6-8" },
+      { exercise: "Pull-up", sets: 3, reps: "2 short of failure" }, { exercise: "Barbell row", sets: 3, reps: "8" }] },
+  { code: "shoulder_bands", name: "Rotator cuff and scapular work", category: "prehab", purpose: "Shoulders: cuff strength and scapular control",
+    sport: "prehab", plan_type: "easy", hard: false, addon: true, target: "Light band, controlled", rpe: 3, duration_min_lo: 10,
+    duration_min_hi: 15, structure: "Light enough to stay pain-free. 2-3 times a week; a band fits in a bag, so it works on travel days.",
+    equipment: ["band"], travel_ok: true, phases: null, progression_group: null, level: null, source_ref: null,
+    exercises: [{ exercise: "Band external rotation", sets: 2, reps: "12-15 each side" }, { exercise: "Band pull-apart", sets: 2, reps: "15" }] },
+  { code: "copenhagen_l1", name: "Copenhagen adduction, level 1", category: "prehab", purpose: "Groin: adductor strength",
+    sport: "prehab", plan_type: "easy", hard: false, addon: true, target: "Controlled, a little hard by the last rep", rpe: 4,
+    duration_min_lo: 5, duration_min_hi: 8, structure: "Side plank with the top knee on a bench or chair; lift the hips and lower leg, lower slowly.",
+    equipment: [], travel_ok: true, phases: null, progression_group: "copenhagen", level: 1,
+    source_ref: "Harøy et al. 2019 (Adductor Strengthening Programme: 41% fewer groin problems)",
+    exercises: [{ exercise: "Copenhagen adduction L1", sets: 2, reps: "6-10 each side" }] },
+];
+const BENCH_HINT = (d: string): LiftSuggestion => ({
+  exercise: "Bench press", last_date: addDays(d, -5), last_kg: 80, last_reps: 6, last_rir: 2, rir_assumed: false,
+  step_pct: 2.5, next_kg: 82.5, next_reps: 6, fewer_sets: 0, why: "RIR 2 last time: +2.5%",
+});
+function libraryView(d: string): LibraryData {
+  const sore = shoulderView(d).flagged;
+  return {
+    state: { date: d, phase: "base", hrv_status: null, restrictions: [], shoulder_flagged: sore, copenhagen_level: 1,
+      copenhagen_reason: "starting at level 1", deload_week: false },
+    sessions: LIB.map((s) => {
+      const swap = sore && s.code === "strength_upper";
+      const mid = Math.round((s.duration_min_lo + s.duration_min_hi) / 2);
+      return {
+        ...s, fits: true, reasons: [],
+        exercises: (swap ? s.exercises.map((e) => e.exercise === "Overhead press" ? { ...e, exercise: "Landmine press" } : e) : s.exercises)
+          .map((e) => e.exercise === "Bench press" ? { ...e, suggestion: BENCH_HINT(d) } : e),
+        changes: swap ? ["Overhead press becomes Landmine press while the shoulders are sore"] : [],
+        hr_target: s.code === "vo2_3x3" ? { bpm: [177, 187], pct_max: [90, 95], max_hr: 197, provisional: false } : null,
+        expected_load: { minutes: mid, internal: Math.round(mid * s.rpe * 0.4), plyo_contacts: 0, sprint_m: 0, shoulder_min: 0 },
+      };
+    }),
+  };
+}
+routes.push(
+  ["GET", /^\/shoulder\/([\d-]+)$/, (m) => shoulderView(m[1])],
+  ["PUT", /^\/shoulder\/([\d-]+)$/, (m, _q, b) => { shoulderPain.set(m[1], b.pain); return shoulderView(m[1]); }],
+  ["GET", /^\/session-library$/, (_m, q) => libraryView(q.get("day") ?? TODAY)],
+  ["GET", /^\/session-library\/(\w+)$/, (m, q) => {
+    const v = libraryView(q.get("day") ?? TODAY);
+    return { state: v.state, session: v.sessions.find((s) => s.code === m[1]) ?? notFound() };
+  }],
+);
+
+routes.push(["GET", /^\/fitness$/, () => {
+  const series = Array.from({ length: 12 }, (_, k) => {
+    const level = 322 - k * 1.1;
+    return { date: day(-77 + k * 7), observed: level + jitter(5), adjusted: level + jitter(3), level,
+      level_lo80: level - 2.2, level_hi80: level + 2.2, n_obs: 8 + k * 2 };
+  });
+  const last = series.at(-1)!;
+  return {
+    min_runs: 10,
+    aerobic_pace: { latest: { ...last, slope_week: -1.1, slope_lo80: -1.6, slope_hi80: -0.6, model: "local_linear_trend" },
+      learning: false, adjusted_for: ["temp", "duration"], series },
+    vo2max: { latest: { date: TODAY, observed: 52, adjusted: 52, level: 51.8, level_lo80: 51.5, level_hi80: 52.1, n_obs: 20,
+      slope_week: 0.1, slope_lo80: 0, slope_hi80: 0.2, model: "local_linear_trend" }, learning: false, adjusted_for: [], series: [] },
+    decoupling: { threshold_pct: 5, recent: [{ date: day(-12), decoupling_pct: 6.1 }, { date: day(-5), decoupling_pct: 4.2 }], share_good: 0.5 },
+  };
+}]);
+
+routes.push(["GET", /^\/insights\/week$/, () => ({ live: false, insights: [] })]);
+routes.push(["POST", /^\/experiments\/design$/, () => {
+  const assignment: Record<string, string> = {};
+  const toMonday = (8 - new Date().getDay()) % 7 || 7;
+  for (let b = 0; b < 8; b++) {
+    const cond = b % 2 === (rand() < 0.5 ? 0 : 1) ? "A" : "B";
+    const len = b % 2 === 0 ? 4 : 3;
+    const off = toMonday + Math.floor(b / 2) * 7 + (b % 2 === 0 ? 0 : 4);
+    for (let k = 0; k < len; k++) assignment[day(off + k)] = cond;
+  }
+  const dates = Object.keys(assignment).sort();
+  experiments.unshift({ id: newId(), hypothesis_id: 0, exposure: "caffeine cutoff", outcome: "sleep_total_min",
+    design: "randomized blocks of 3-4 days (Mon-Thu and Fri-Sun): Caffeine cutoff: noon vs 3 pm",
+    start_date: dates[0], end_date: dates.at(-1)!, status: "planned", assignment: assignment as Experiment["assignment"],
+    protocol: { action_text: "noon or 3 pm caffeine cutoff" }, result_summary: null });
+  return { id: experiments[0].id };
+}]);
+routes.push(["GET", /^\/experiments\/next$/, () => (experiments.some((e) => e.status === "running" || e.status === "planned")
+  ? { suggestion: null }
+  : { suggestion: { code: "caffeine_cutoff", name: "Caffeine cutoff: noon vs 3 pm", weeks: 4,
+      conditions: { A: "noon cutoff", B: "3 pm cutoff" }, outcomes: ["sleep_total_min", "sleep_midpoint_min", "hrv"] } })]);
+
+// Demo mode has no medication: it is sensitive, and demo screenshots never show it (H5).
+routes.push(
+  ["GET", /^\/medication\/today$/, () => ({ date: TODAY, medications: [] })],
+  ["GET", /^\/medications$/, () => []],
+);
+
+routes.push(["GET", /^\/intensity$/, () => [
+  { week_start: day(-7 - new Date().getDay()), low_min: 210, mid_min: 70, high_min: 25, easy_pct: 68.9, pattern: "moderate_heavy", n_sessions: 6 },
+  { week_start: day(-((new Date().getDay() + 6) % 7)), low_min: 150, mid_min: 30, high_min: 18, easy_pct: 75.8, pattern: "pyramidal", n_sessions: 4 },
+]]);
+
+const seasonView = () => ({
+  season: { id: 1, first_game: "2027-04-01", season_end: null, base_start: "2026-11-09" },
+  phases: [
+    { phase: "base", start_date: "2026-11-09", end_date: "2026-12-20", source: "default", focus: "One VO2 session a week, one speed/jump session, two strength sessions" },
+    { phase: "deload", start_date: "2026-12-21", end_date: "2027-01-03", source: "default", focus: "Reduced volume, flexible days" },
+    { phase: "vo2_build", start_date: "2027-01-04", end_date: "2027-02-07", source: "default", focus: "Two VO2 sessions a week" },
+    { phase: "preseason", start_date: "2027-02-08", end_date: "2027-03-31", source: "default", focus: "Repeated sprints, change of direction, plyometrics" },
+    { phase: "in_season", start_date: "2027-04-01", end_date: null, source: "default", focus: "Games anchor the week" },
+  ],
+  current: "base", current_focus: "One VO2 session a week (3 x 3 building to 4 x 4), one speed/jump session, two strength sessions",
+  weeks_to_first_game: 21,
+});
+routes.push(["GET", /^\/season$/, () => seasonView()], ["PUT", /^\/season$/, () => seasonView()]);
 
 export async function mockRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
   await new Promise((r) => setTimeout(r, 90 + rand() * 120));

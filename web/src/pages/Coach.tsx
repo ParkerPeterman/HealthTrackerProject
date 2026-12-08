@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, type Experiment, type Hypothesis, type Proposals, type Recommendation, type Rule } from "../api";
+import { api, type Experiment, type Hypothesis, type Proposals, type Recommendation, type Rule, type ShadowLogRow } from "../api";
 import { Chips, CoachText, Empty, Icon, Stars, useRun } from "../components/ui";
 import { dayLabel } from "../dates";
 
@@ -133,8 +133,11 @@ function Rules() {
                 <div className="meta">
                   {r.rule_id} · {r.evidence_level}
                   {r.n_actions ? ` · followed ${Math.round((r.followed_rate ?? 0) * 100)}% of ${r.n_actions}` : ""}
+                  {r.schedule && r.status === "shadow" &&
+                    ` · ${r.schedule.planned_on ? `planned ${dayLabel(r.schedule.planned_on)}` : "on evidence"}`}
                 </div>
               </div>
+              {r.schedule?.due && <span className="badge tint hue-warn">due</span>}
               <span className={`badge ${r.status === "active" ? "active" : "shadow"}`}>{r.status}</span>
             </button>
             {open === r.rule_id && (
@@ -146,6 +149,12 @@ function Rules() {
                   </div>
                 )}
                 {r.min_history_days > 0 && <div className="tiny muted">Needs {r.min_history_days} days of history before it runs.</div>}
+                {r.schedule && r.status === "shadow" && (
+                  <div className="small">
+                    {r.schedule.note}.{r.schedule.due ? " Due for a look: check the evidence, then switch it on." : ""}
+                    {r.schedule.evidence && <div className="tiny muted">Last week: {r.schedule.evidence}</div>}
+                  </div>
+                )}
                 {r.parameters.map((p) => (
                   <ParamRow key={p.name} rule={r.rule_id} p={p} />
                 ))}
@@ -209,6 +218,8 @@ function Findings() {
       {supported.length === 0 && <Empty>Nothing has passed every check yet. That takes weeks of data, by design.</Empty>}
       {supported.map((h) => <Finding key={h.id} h={h} />)}
       <h3 className="section-title">Promising, not proven ({weak.length})</h3>
+      <WeekInsights />
+      {!runningExp && <SuggestedExperiment />}
       <p className="tiny muted" style={{ margin: 0 }}>Randomized self-experiments are the strongest test. Start one for a hypothesis below.</p>
       {weak.map((h) => (
         <Finding key={h.id} h={h} action={h.can_experiment && !runningExp ? () => run(async () => {
@@ -236,7 +247,8 @@ function Findings() {
 function Finding({ h, action }: { h: Hypothesis; action?: () => void }) {
   return (
     <div className="card tight stack">
-      <div className="small">{h.summary ?? `${h.exposure} → ${h.outcome}`}</div>
+      <div className="small">{h.claim ?? h.summary ?? `${h.exposure} → ${h.outcome}`}</div>
+      {h.shown === false && <div className="tiny muted">Rests on a low-quality measure, so it isn't used for advice.</div>}
       {action && <button className="btn small" style={{ alignSelf: "flex-start" }} onClick={action}>Test it: 2-week experiment</button>}
     </div>
   );
@@ -247,7 +259,7 @@ function ExperimentDays({ exp }: { exp: Experiment }) {
   return (
     <div className="row wrap" aria-label="Experiment schedule">
       {days.map(([d, cond]) => (
-        <span key={d} className={`badge ${cond === "treatment" ? "game" : ""}`} title={cond}>
+        <span key={d} className={`badge ${cond === "treatment" || cond === "A" ? "game" : ""}`} title={cond}>
           {new Date(d + "T12:00").toLocaleDateString(undefined, { month: "numeric", day: "numeric" })} {cond === "treatment" ? "T" : "C"}
         </span>
       ))}
@@ -263,6 +275,7 @@ function History() {
   if (!data.length) return <Empty>No recommendations yet.</Empty>;
   return (
     <div className="stack">
+      <ShadowLog />
       {data.map((r) => {
         const graded = r.actions.filter((a) => a.followed != null);
         const followed = graded.filter((a) => a.followed).length;
@@ -299,6 +312,88 @@ function History() {
           </details>
         );
       })}
+    </div>
+  );
+}
+
+/** B7: the next block-randomized experiment, chosen by how much it should teach about sleep and endurance. */
+/** Section 13: where the old and new logic disagreed last week (the evidence for switching a shadow part on). */
+function ShadowLog() {
+  const { data } = useQuery({ queryKey: ["shadow-log"], queryFn: () => api.get<ShadowLogRow[]>("/shadow-log?weeks=1") });
+  if (!data?.length) return null;
+  return (
+    <details className="card tight">
+      <summary className="spread small">
+        <span>Shadow comparisons</span>
+        <span className="muted">week of {dayLabel(data[0].week_start)}</span>
+      </summary>
+      <ul className="small" style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+        {data.map((r) => <li key={r.component}>{r.summary}</li>)}
+      </ul>
+      <p className="tiny muted" style={{ margin: "8px 0 0" }}>Old and new logic run side by side; this changes nothing by itself.</p>
+    </details>
+  );
+}
+
+function SuggestedExperiment() {
+  const qc = useQueryClient();
+  const run = useRun();
+  const { data } = useQuery({
+    queryKey: ["experiment-next"],
+    queryFn: () => api.get<{ suggestion: { code: string; name: string; weeks: number; conditions: Record<string, string>; outcomes: string[] } | null }>("/experiments/next"),
+  });
+  const s = data?.suggestion;
+  if (!s) return null;
+  return (
+    <div className="card stack" style={{ gap: 8 }}>
+      <div className="spread"><h3>Suggested experiment</h3><span className="tiny muted">{s.weeks} weeks</span></div>
+      <div className="small">{s.name}</div>
+      <p className="tiny muted" style={{ margin: 0 }}>
+        Randomized blocks of 3-4 days ({Object.values(s.conditions).join(" or ")}), starting next Monday. Each day Today shows
+        your condition; the food log grades it, so there is nothing extra to log. Outcomes: {s.outcomes.map((o) => o.replaceAll("_", " ")).join(", ")}.
+      </p>
+      <button className="btn primary small" style={{ alignSelf: "flex-start" }} onClick={() => run(async () => {
+        await api.post("/experiments/design", { design: s.code });
+        qc.invalidateQueries({ queryKey: ["experiments"] });
+        qc.invalidateQueries({ queryKey: ["experiment-next"] });
+      }, "Experiment starts next Monday")}>Start it</button>
+    </div>
+  );
+}
+
+/** C3: at most three insights a week, ranked; Section 13's "new to me" / "knew it" rating. */
+function WeekInsights() {
+  const qc = useQueryClient();
+  const run = useRun();
+  const { data } = useQuery({
+    queryKey: ["insights-week"],
+    queryFn: () => api.get<{ live: boolean; insights: { week_start: string; key: string; kind: string; text: string; rating: "new" | "knew" | null }[];
+                             ratings?: { new: number; rated: number; target_share: number } }>("/insights/week"),
+  });
+  const r = data?.ratings;
+  if (!data?.live || !data.insights.length) return null;
+  return (
+    <div className="card stack" style={{ gap: 10 }}>
+      <h3>This week</h3>
+      {data.insights.map((i) => (
+        <div key={i.key} className="stack" style={{ gap: 6 }}>
+          <div className="small">{i.text}</div>
+          <div className="chips" role="radiogroup" aria-label="Was this new to you?">
+            {(["new", "knew"] as const).map((r) => (
+              <button key={r} type="button" role="radio" aria-checked={i.rating === r} className={`chip${i.rating === r ? " on" : ""}`}
+                      onClick={() => run(async () => {
+                        await api.put(`/insights/week/${i.week_start}/${encodeURIComponent(i.key)}/rating`, { rating: r });
+                        qc.invalidateQueries({ queryKey: ["insights-week"] });
+                      })}>{r === "new" ? "New to me" : "Knew it"}</button>
+            ))}
+          </div>
+        </div>
+      ))}
+      {r && r.rated > 0 && (
+        <div className="tiny muted">
+          {r.new} of {r.rated} rated so far were new to you (the aim is at least {Math.round(r.target_share * 100)}%).
+        </div>
+      )}
     </div>
   );
 }

@@ -53,7 +53,7 @@ elif acwr < 0.8:
     lvl, txt = "warning", f"ACWR {acwr:.2f} (detraining)"
 else:
     lvl, txt = "good", f"ACWR {acwr:.2f} (sweet spot)"
-cols[3].metric("7-day load", _v(y.get("acute_load_7d")), help="session RPE x minutes, last 7 days")
+cols[3].metric("7-day load", _v(y.get("load_week")), help="internal load (TRIMP, or effort x minutes calibrated to it), last 7 days; the ratio below is descriptive")
 cols[3].markdown(c.status_chip(lvl, txt), unsafe_allow_html=True)
 
 st.divider()
@@ -67,7 +67,11 @@ with left:
         meta = []
         if r["llm_model"]:
             meta.append(f"phrased by {r['llm_model']}")
-        if r["output_check"] == "failed_fallback_used":
+        sections = ((r.get("llm_check") or {}).get("sections") or {}) if isinstance(r.get("llm_check"), dict) else {}
+        fallback = [k for k, v in sections.items() if v.get("source") == "template_fallback"]
+        if r["output_check"] == "failed_fallback_used" and sections and len(fallback) < len(sections):
+            meta.append(f"template for {', '.join(fallback)} (the LLM's wording failed its check)")
+        elif r["output_check"] == "failed_fallback_used":
             meta.append("LLM output failed its check; template used")
         elif r["output_check"] is None:
             meta.append("template")

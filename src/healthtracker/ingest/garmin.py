@@ -30,9 +30,16 @@ DAILY_ENDPOINTS: dict[str, str] = {
     "daily_summary": "get_user_summary",
     "heart_rates": "get_heart_rates",
     "max_metrics": "get_max_metrics",
+    "stress": "get_stress_data",   # I2: ~3-min stress and Body Battery arrays
+    "steps": "get_steps_data",     # I2: 15-minute step buckets
 }
 
+OPTIONAL_ENDPOINTS = {"stress", "steps"}
+
 RUN_TYPES = {"running", "treadmill_running", "trail_running", "track_running", "street_running"}
+# Other HR-tracked endurance work: per-second HR gives real time in zones and TRIMP (A5, A6).
+FIT_TYPES = RUN_TYPES | {"cycling", "road_biking", "indoor_cycling", "mountain_biking", "gravel_cycling",
+                         "virtual_ride", "hiit", "cardio_training", "indoor_rowing", "elliptical", "hiking"}
 
 
 class GarminNotLoggedIn(RuntimeError):
@@ -90,7 +97,14 @@ def fetch_days(client, start: date, end: date, pause_s: float = 0.3) -> int:
     while day <= end:
         with connect() as conn:
             for endpoint, method in DAILY_ENDPOINTS.items():
-                payload = _call(getattr(client, method), day.isoformat())
+                if endpoint in OPTIONAL_ENDPOINTS:
+                    try:  # I2: an intraday endpoint failing never costs the day's sleep and HRV
+                        payload = _call(getattr(client, method), day.isoformat())
+                    except Exception:  # noqa: BLE001
+                        log.warning("Garmin %s for %s failed; skipping it", endpoint, day, exc_info=True)
+                        continue
+                else:
+                    payload = _call(getattr(client, method), day.isoformat())
                 if payload in (None, {}, []):
                     continue
                 new += store_raw(conn, "garmin", endpoint, day, payload)
@@ -100,7 +114,7 @@ def fetch_days(client, start: date, end: date, pause_s: float = 0.3) -> int:
 
 
 def fetch_activities(client, start: date, end: date, pause_s: float = 0.3) -> int:
-    """Fetch activities in [start, end] plus detail, splits, and (runs) FIT samples."""
+    """Fetch activities in [start, end] plus detail, splits (runs), and FIT samples (endurance work)."""
     s = get_settings()
     activities = _call(client.get_activities_by_date, start.isoformat(), end.isoformat()) or []
     new = 0
@@ -118,11 +132,11 @@ def fetch_activities(client, start: date, end: date, pause_s: float = 0.3) -> in
                 splits = _call(client.get_activity_splits, str(act_id))
                 if splits:
                     new += store_raw(conn, "garmin", "activity_splits", for_date, splits)
-                if s.garmin_fetch_fit:
-                    fit = _download_fit(client, act_id)
-                    if fit:
-                        fit["activityId"] = act_id
-                        new += store_raw(conn, "garmin_fit", "fit_activity", for_date, fit)
+            if type_key in FIT_TYPES and s.garmin_fetch_fit:  # per-second HR, cadence, and altitude
+                fit = _download_fit(client, act_id)
+                if fit:
+                    fit["activityId"] = act_id
+                    new += store_raw(conn, "garmin_fit", "fit_activity", for_date, fit)
         time.sleep(pause_s)
     return new
 

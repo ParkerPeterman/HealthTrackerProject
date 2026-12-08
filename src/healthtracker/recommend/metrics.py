@@ -29,7 +29,7 @@ OVERNIGHT_METRICS = {
 OUTCOME_DIRECTION = {
     "hrv_z_30d": 1, "rhr_z_30d": -1, "sleep_score_z_30d": 1, "hrv": 1, "resting_hr": -1,
     "sleep_score": 1, "sleep_total_min": 1, "energy": 1, "mood": 1, "soreness": -1,
-    "max_pain_activity": -1, "avg_stress": -1,
+    "max_pain_activity": -1, "avg_stress": -1, "shoulder_pain": -1,
 }
 
 ZERO_WHEN_LOGGED = {"last_caffeine_hour", "caffeine_mg", "alcohol_drinks"}
@@ -168,13 +168,35 @@ class MetricResolver:
         if name == "injury_seen_professional":
             row = fetch_one(self.conn, "SELECT seen_professional FROM core.injury WHERE id = %s", (int(arg),))
             return None if row is None else float(bool(row["seen_professional"]))
+        if name == "area_seen_professional":
+            from healthtracker.planning.prehab import seen_professional
+
+            return float(seen_professional(self.conn, arg))
         if name == "bedtime_hour":
             row = fetch_one(self.conn,
                             """SELECT extract(epoch FROM (sleep_start AT TIME ZONE %s)
                                       - (date - 1)::timestamp) / 3600.0 AS h
                                FROM core.sleep WHERE date = %s""", (self.tz, d))
             return round(float(row["h"]), 2) if row and row["h"] is not None else None
+        if name == "notifications":  # I8: notifications from 'package|channel' that day
+            pkg, _, ch = arg.partition("|")
+            row = fetch_one(self.conn, """SELECT count(*) AS n FROM core.notification_event
+                                          WHERE package = %s AND (%s = '' OR channel_id = %s)
+                                            AND (posted_at AT TIME ZONE %s)::date = %s""", (pkg, ch, ch, self.tz, d))
+            return float(row["n"]) if self._screen_covered(d) else None
+        if name == "app_opens":  # I8: times the app came to the front that day
+            row = fetch_one(self.conn, """SELECT count(*) AS n FROM core.screen_session
+                                          WHERE app = %s AND (start_utc AT TIME ZONE %s)::date = %s""", (arg, self.tz, d))
+            return float(row["n"]) if self._screen_covered(d) else None
+        if name == "screen_after_bedtime_tonight":  # I8: tonight's late use is on tomorrow's row
+            row = fetch_one(self.conn, """SELECT after_bedtime_min FROM analytics.screen_daily
+                                          WHERE device_id = 0 AND complete AND date = %s""", (d + timedelta(days=1),))
+            return float(row["after_bedtime_min"]) if row and row["after_bedtime_min"] is not None else None
         raise KeyError(f"unknown metric {metric}")
+
+    def _screen_covered(self, d: date) -> bool:
+        row = fetch_one(self.conn, "SELECT complete FROM analytics.screen_daily WHERE device_id = 0 AND date = %s", (d,))
+        return bool(row and row["complete"])  # a phone that sent nothing can't show the condition was kept
 
     def baseline(self, metric: str, d: date) -> float | None:
         """Mean of the metric over the 30 eligible days before d (z-scores: 0)."""

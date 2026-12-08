@@ -6,12 +6,15 @@ way, so a rule proves itself before it is ever shown.
 
 from __future__ import annotations
 
+import math
 from datetime import date, timedelta
 
 import psycopg
 
+from healthtracker.components import is_live
 from healthtracker.db import execute, fetch_all, insert, upsert
 from healthtracker.jsonutil import to_jsonable
+from healthtracker.recommend.fair import decision_state
 from healthtracker.rules.base import RuleContext
 from healthtracker.rules.engine import Evaluated
 from healthtracker.units import Display, fmt_hour
@@ -32,6 +35,43 @@ def _hm(minutes) -> str | None:
     return f"{h}h{m:02d}"
 
 
+def seven_day_recovery(ctx: RuleContext) -> dict:
+    """A2: 7-day HRV and resting HR, and (once COMP_HRV_BANDS is on) where they sit in their bands."""
+    hrv, rhr = ctx.metric_status.get("ln_hrv") or {}, ctx.metric_status.get("resting_hr") or {}
+    out: dict = {}
+    if hrv.get("acute") is not None:
+        out["hrv_7d_ms"] = round(math.exp(hrv["acute"]))
+        if hrv.get("cv_7d") is not None:
+            out["hrv_cv_7d_pct"] = round(float(hrv["cv_7d"]), 1)
+    if rhr.get("acute") is not None:
+        out["resting_hr_7d_bpm"] = round(float(rhr["acute"]))
+    if not hrv:
+        return out
+    if is_live(ctx.components, "COMP_HRV_BANDS", ctx.history_days) and hrv.get("status"):
+        out["hrv_7d_status"] = hrv["status"]
+        out["hrv_normal_band_ms"] = [round(math.exp(hrv["band_lo"])), round(math.exp(hrv["band_hi"]))]
+        if rhr.get("status"):
+            out["resting_hr_7d_status"] = rhr["status"]
+            out["resting_hr_normal_band_bpm"] = [round(float(rhr["band_lo"])), round(float(rhr["band_hi"]))]
+    elif (hrv.get("maturity") or 0) < 1:
+        out["baseline_learning_days"] = int(hrv.get("base_n") or 0)
+    return out
+
+
+def sleep_regularity(ctx: RuleContext) -> dict:
+    """E1, once 14 nights exist: SRI (-100..100, higher is more regular), midpoint spread, weekend shift."""
+    t = ctx.today
+    if not is_live(ctx.components, "COMP_SLEEP_REGULARITY", ctx.history_days):
+        return {}
+    sri = t.get("sri_28d") if t.get("sri_28d") is not None else t.get("sri_7d")
+    return {k: v for k, v in {
+        "sleep_regularity_index": _r(sri),
+        "sleep_midpoint_spread_min": _r(t.get("midpoint_sd_28d") if t.get("midpoint_sd_28d") is not None
+                                       else t.get("midpoint_sd_7d")),
+        "weekend_sleep_later_min": _r(t.get("weekend_gap_min_28d")),
+    }.items() if v is not None}
+
+
 def build_status(ctx: RuleContext) -> dict:
     """Today's numbers in display units, as the LLM and dashboard see them."""
     d = Display(ctx.profile.display_units)
@@ -45,12 +85,17 @@ def build_status(ctx: RuleContext) -> dict:
             "resting_hr_vs_baseline_sd": _r(t.get("rhr_z_30d"), 1),
             "sleep_last_night": _hm(t.get("sleep_total_min")),
             "sleep_score": _r(t.get("sleep_score")),
+            **seven_day_recovery(ctx),
+            **sleep_regularity(ctx),
         },
         "training": {
             "load_yesterday": _r(y.get("session_load")),
             "load_7d": _r(y.get("acute_load_7d")),
             "weekly_avg_load_28d": _r(y.get("chronic_load_28d")),
-            "acute_chronic_ratio": _r(y.get("acwr"), 2),
+            "acute_chronic_ratio": _r(y.get("acwr"), 2),  # descriptive only (D1)
+            "internal_load_7d": _r(y.get("load_week")),
+            "internal_load_change_vs_prior_week_pct": _r(y.get("load_week_change_pct")),
+            "chronic_internal_load_per_week": _r(y.get("chronic_ewma") * 7) if y.get("chronic_ewma") is not None else None,
             "days_since_game": _r(y.get("days_since_game")),
             "next_game_in_days": _r(t.get("next_game_in_days")),
             f"run_{d.distance_unit}_7d": d.distance_km(y.get("run_km_7d")),
@@ -108,7 +153,7 @@ def upcoming(ctx: RuleContext) -> list[dict]:
             continue
         out.append(_drop_empty({
             "day": "today" if s["date"] == ctx.date else f"{s['date']:%a %m-%d}",
-            "session": f"{s['session_type']} {s['sport']}".strip(),
+            "session": s["notes"] if s.get("session_code") and s.get("notes") else f"{s['session_type']} {s['sport']}".strip(),
             "minutes": s.get("planned_duration_min"), "rpe": s.get("planned_rpe"),
             "focus": s.get("focus_muscles") or None,
         }))
@@ -116,14 +161,30 @@ def upcoming(ctx: RuleContext) -> list[dict]:
 
 
 def supported_insights(conn: psycopg.Connection) -> list[dict]:
+    """C5: supported insights as their structured records (the guard checks phrasing against them).
+    Once COMP_INSIGHT_RANKING is live, the week's ranked insights (at most three) replace them."""
+    from healthtracker.components import component_status
+
+    if is_live(component_status(conn), "COMP_INSIGHT_RANKING"):
+        ranked = fetch_all(conn, """SELECT text, p, estimate FROM analytics.weekly_insight WHERE shown
+                                    AND week_start = (SELECT max(week_start) FROM analytics.weekly_insight)
+                                    ORDER BY score DESC""")
+        from healthtracker.stats.records import confidence_word
+
+        return [{"finding": r["text"], "confidence": confidence_word(float(r["p"])), "effect": r["estimate"]}
+                for r in ranked]
     rows = fetch_all(
         conn,
-        """SELECT DISTINCT ON (i.hypothesis_id) h.exposure, h.outcome, h.lag_days, i.effect_size,
-                  i.n_exposed, i.n_unexposed, i.summary, i.status
-           FROM analytics.insight i JOIN analytics.hypothesis h ON h.id = i.hypothesis_id
-           ORDER BY i.hypothesis_id, i.computed_at DESC""")
-    return [{"finding": r["summary"], "n_days": r["n_exposed"] + r["n_unexposed"]}
-            for r in rows if r["status"] == "supported"][:5]
+        """SELECT DISTINCT ON (i.hypothesis_id) i.status, i.shown, i.record
+           FROM analytics.insight i ORDER BY i.hypothesis_id, i.computed_at DESC""")
+    out = []
+    for r in rows:
+        rec = r["record"]
+        if r["status"] != "supported" or not r["shown"] or not rec:
+            continue
+        out.append({"finding": rec["text"], "confidence": rec["confidence"], "effect": rec["effect"],
+                    "unit": rec["unit"], "interval": rec["interval"], "n_days": rec["n_days"]})
+    return out[:5]
 
 
 def dominated_actions(fired: list[Evaluated]) -> set[int]:
@@ -184,6 +245,7 @@ def write_recommendation(conn: psycopg.Connection, ctx: RuleContext, results: li
         returning="id")[0]
     execute(conn, "DELETE FROM analytics.recommendation_action WHERE recommendation_id = %s", (rec_id,))
     hidden = dominated_actions(fired)
+    state = decision_state(ctx.today)
     n = 0
     for e in fired:
         for a in e.result.actions:
@@ -193,6 +255,7 @@ def write_recommendation(conn: psycopg.Connection, ctx: RuleContext, results: li
                 "action_text": a.action_text, "metric": a.metric, "comparator": a.comparator,
                 "target_value": a.target_value, "target_value_high": a.target_value_high,
                 "evaluate_on": a.evaluate_on, "outcome_metric": a.outcome_metric,
+                "state": state,  # G5: the decision-time state, for fair grading
             })
             n += 1
     return 1 + n  # the recommendation row plus its actions

@@ -42,28 +42,50 @@ with left:
     fig = go.Figure()
     c.band(fig, 0.8, 1.3, "0.8-1.3")
     c.line(fig, f["date"], f["acwr"], "ACWR", slot=0, fmt=".2f")
-    c.show(c.base_layout(fig, "Acute:chronic workload ratio", "ratio", legend=False), key="ratio")
+    c.show(c.base_layout(fig, "Acute:chronic ratio (descriptive only; decisions use weekly change)", "ratio",
+                         legend=False), key="ratio")
 with right:
-    pace = f["pace_at_ref_hr_s_km"]
-    if d.imperial:
-        pace = pace.map(lambda v: None if pd.isna(v) else pace_s_per_km_to_s_per_mi(v))
-    pace_min = pace / 60
-    labels = [None if pd.isna(v) else f"{int(v // 60)}:{int(round(v % 60)):02d}" for v in pace]
+    # D3: underlying aerobic fitness (Kalman-smoothed), its 80% band, and each run at reference conditions.
+    ft = c.query("""SELECT date, adjusted, level, level_lo80, level_hi80, n_obs FROM analytics.fitness_trend
+                    WHERE metric = 'aerobic_pace' AND date BETWEEN %s AND %s ORDER BY date""", (start, end))
+    if ft.empty:
+        c.empty_state("No aerobic fitness trend yet (needs steady runs with a pace at the reference HR).")
+    else:
+        conv = (lambda v: None if pd.isna(v) else pace_s_per_km_to_s_per_mi(v)) if d.imperial else (lambda v: v)
+        for col in ("adjusted", "level", "level_lo80", "level_hi80"):
+            ft[col] = ft[col].map(conv)
+        pal = c.palette()
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=pd.concat([ft["date"], ft["date"][::-1]]),
+                                 y=pd.concat([ft["level_hi80"], ft["level_lo80"][::-1]]), fill="toself",
+                                 fillcolor=pal["band"], line={"width": 0}, hoverinfo="skip", name="80% range"))
+        c.line(fig, ft["date"], ft["level"], "fitness trend", slot=0, fmt=".0f")
+        c.dots(fig, ft["date"], ft["adjusted"], "run, adjusted", slot=1, fmt=".0f", size=6)
+        fig = c.base_layout(fig, "Pace at reference HR, at reference conditions (lower is fitter)",
+                            f"s{d.pace_unit}", legend=False)
+        fig.update_yaxes(autorange="reversed")
+        c.show(fig, ft, key="pace")
+        learning = int(ft["n_obs"].iloc[-1]) < 10
+        ref = c.profile().get("ref_hr_bpm")
+        st.caption(f"Reference HR: {int(ref) if ref and not pd.isna(ref) else 'auto (75% of max)'} bpm · "
+                   f"{'still learning (under 10 steady runs) · ' if learning else ''}"
+                   f"VO2 max (Garmin): {f['vo2max'].dropna().iloc[-1] if f['vo2max'].notna().any() else '–'}")
+
+st.subheader("Intensity distribution")
+iw = c.query("""SELECT week_start, low_min, mid_min, high_min, easy_pct, pattern, hr_share, n_sessions
+                FROM analytics.intensity_weekly WHERE week_start >= %s ORDER BY week_start""", (start,))
+if iw.empty:
+    c.empty_state("No endurance sessions in this range.")
+else:
     fig = go.Figure()
-    color = c.palette()["series"][0]
-    fig.add_trace(go.Scatter(x=f["date"], y=pace, mode="lines", customdata=labels, name="pace",
-                             line={"color": color, "width": 2},
-                             hovertemplate=f"pace: %{{customdata}}{d.pace_unit}<extra></extra>"))
-    fig = c.base_layout(fig, "Pace at reference HR (lower is fitter)", f"min{d.pace_unit}", legend=False)
-    if pace.notna().any():
-        lo, hi = int(pace.min() // 15 * 15), int(pace.max() // 15 * 15 + 15)
-        ticks = list(range(lo, hi + 1, 15))
-        fig.update_yaxes(autorange="reversed", tickvals=ticks, ticktext=[f"{t // 60}:{t % 60:02d}" for t in ticks])
-    ref = c.profile().get("ref_hr_bpm")
-    c.show(fig, pd.DataFrame({"date": f["date"], f"pace min{d.pace_unit}": pace_min.round(2),
-                              "vo2max": f["vo2max"]}), key="pace")
-    st.caption(f"Reference HR: {int(ref) if ref and not pd.isna(ref) else 'auto (75% of max)'} bpm · "
-               f"VO2 max (Garmin): {f['vo2max'].dropna().iloc[-1] if f['vo2max'].notna().any() else '–'}")
+    for col, name, slot in (("low_min", "easy", 0), ("mid_min", "moderate", 3), ("high_min", "hard", 2)):
+        fig.add_trace(go.Bar(x=pd.to_datetime(iw["week_start"]), y=iw[col], name=name,
+                             marker={"color": pal["series"][slot], "cornerradius": 3},
+                             hovertemplate=f"{name}: %{{y:.0f}} min<extra></extra>"))
+    fig.update_layout(barmode="stack", bargap=0.25)
+    c.show(c.base_layout(fig, "Weekly minutes by intensity (aim: pyramidal, 75-80% easy)", "min"), iw, key="tid")
+    st.caption("Three zones: easy below ~80% of max HR, hard from ~88%. Games and sessions without heart rate count "
+               "whole at their effort. Lifting isn't included.")
 
 st.subheader("Lifting")
 lp = c.query("""SELECT p.date, e.name, p.best_e1rm_kg, p.top_set_kg, p.top_set_reps FROM analytics.lift_progress p
@@ -99,9 +121,21 @@ with right:
         fig.update_layout(hovermode="closest")
         c.show(fig, vol, key="volume")
 
+st.subheader("Runs and weather")
+runs = c.query("""SELECT date, session_type, duration_min, pace_at_ref_hr_s_km, decoupling_pct, temp_c, dew_point_c,
+                         wind_kmh, weather_source FROM analytics.session_features
+                  WHERE sport = 'run' AND date >= %s ORDER BY date DESC""", (start,))
+if runs.empty:
+    c.empty_state("No runs in this range.")
+else:
+    st.dataframe(runs, hide_index=True, width="stretch")
+    if runs["temp_c"].notna().any():
+        st.caption("Temperature, dew point, and wind at each run's midpoint (forecast values are provisional until "
+                   "the archive catches up). Weather data by [Open-Meteo.com](https://open-meteo.com/).")
+
 st.subheader("Plan vs actual")
-plan = c.query("""SELECT p.date, p.sport, p.session_type, p.planned_duration_min AS planned_min,
-                         p.planned_rpe, p.status, p.origin,
+plan = c.query("""SELECT p.date, coalesce(p.notes, p.sport) AS session, p.session_type,
+                         p.planned_duration_min AS planned_min, p.planned_rpe, p.status, p.origin, p.optional,
                          round(w.duration_s / 60.0) AS actual_min, w.rpe AS actual_rpe
                   FROM core.planned_session p LEFT JOIN core.workout w ON w.id = p.linked_workout_id
                   WHERE p.date BETWEEN %s AND %s + 14 ORDER BY p.date DESC""", (end - pd.Timedelta(days=28), end))
@@ -109,3 +143,11 @@ if plan.empty:
     c.empty_state("No planned sessions yet. Add games in the app; the weekly job generates the rest.")
 else:
     st.dataframe(plan, hide_index=True, width="stretch")
+
+graded = c.query("""SELECT week_start, version, phase, adherence_pct, key_done, key_planned, load_planned, load_actual,
+                           response->>'hrv_status' AS hrv_end_of_week, response->>'soreness_avg' AS soreness
+                    FROM analytics.week_plan WHERE superseded_at IS NULL AND week_start >= %s
+                    ORDER BY week_start DESC""", (end - pd.Timedelta(days=84),))
+if not graded.empty:
+    st.caption("Weekly plans (F3): adherence counts the non-optional sessions matched to a workout.")
+    st.dataframe(graded, hide_index=True, width="stretch")

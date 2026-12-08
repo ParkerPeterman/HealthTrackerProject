@@ -8,6 +8,7 @@ Analysis is intention-to-treat: outcome by assigned condition.
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 
 import numpy as np
@@ -15,6 +16,8 @@ import pandas as pd
 import psycopg
 
 from healthtracker.db import execute, fetch_all, fetch_one, insert
+from healthtracker.jsonutil import to_jsonable
+from healthtracker.medication import is_sensitive
 from healthtracker.stats.hypothesis import parse_exposure
 from healthtracker.stats.insights import load_features_frame
 from healthtracker.units import fmt_hour
@@ -34,6 +37,8 @@ PRESETS = {
 
 def protocol_for(exposure: str, outcome: str, lag: int) -> dict:
     col, op, val = parse_exposure(exposure)
+    if is_sensitive(col):
+        raise ValueError("medication is never an experiment")
     if col not in PRESETS or op not in (">=", ">"):
         raise ValueError(f"no experiment preset for exposure {exposure!r}")
     return {**PRESETS[col](val), "outcome": outcome, "outcome_lag": lag}
@@ -57,6 +62,8 @@ def create_experiment(conn: psycopg.Connection, hypothesis_id: int, start: date,
     h = fetch_one(conn, "SELECT * FROM analytics.hypothesis WHERE id = %s", (hypothesis_id,))
     if not h:
         raise ValueError("unknown hypothesis")
+    if is_sensitive(parse_exposure(h["exposure"])[0]) or (protocol and is_sensitive(protocol.get("metric", ""))):
+        raise ValueError("medication is never an experiment")
     protocol = protocol or protocol_for(h["exposure"], h["outcome"], h["lag_days"])
     assignment = assign_days(start, days, seed)
     end = start + timedelta(days=len(assignment) - 1)
@@ -111,8 +118,15 @@ def update_experiments(conn: psycopg.Connection, as_of: date) -> int:
                          WHERE status = 'planned' AND start_date <= %s""", (as_of,))
     for exp in fetch_all(conn, """SELECT * FROM analytics.experiment
                                   WHERE status = 'running' AND end_date < %s""", (as_of,)):
-        summary = analyze(conn, exp)
-        execute(conn, "UPDATE analytics.experiment SET status = 'done', result_summary = %s WHERE id = %s",
-                (summary, exp["id"]))
+        if exp.get("design_code"):  # B7 block designs: Bayesian, with trend, carryover, travel
+            from healthtracker.stats.designs import finish_block_experiment
+
+            summary, result = finish_block_experiment(conn, exp)
+            execute(conn, "UPDATE analytics.experiment SET status = 'done', result_summary = %s, result = %s "
+                          "WHERE id = %s", (summary, json.dumps(to_jsonable(result)), exp["id"]))
+        else:
+            summary = analyze(conn, exp)
+            execute(conn, "UPDATE analytics.experiment SET status = 'done', result_summary = %s WHERE id = %s",
+                    (summary, exp["id"]))
         n += 1
     return n

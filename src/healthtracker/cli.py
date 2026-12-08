@@ -16,6 +16,8 @@ proposals_app = typer.Typer(help="Review rule changes proposed by the weekly job
 rules_app = typer.Typer(help="Inspect and change rule status", no_args_is_help=True)
 app.add_typer(proposals_app, name="proposals")
 app.add_typer(rules_app, name="rules")
+device_app = typer.Typer(help="Phones and computers that send screen usage (Section I)", no_args_is_help=True)
+app.add_typer(device_app, name="device")
 
 
 def _setup_logging(verbose: bool = False) -> None:
@@ -163,6 +165,26 @@ def demo(days: int = typer.Option(180, help="Days of synthetic history"),
 
 
 @app.command()
+def evaluate(days: str = typer.Option("14,30,60,120", help="Comma-separated demo lengths"),
+             out: Path = typer.Option(None, help="Write the markdown report here"),
+             keep: bool = typer.Option(False, help="Keep the scratch databases"),
+             no_runtime: bool = typer.Option(False, help="Skip the nightly and weekly timing runs")) -> None:
+    """Section 13: run the methods on demo athletes of several lengths and report what they find."""
+    from healthtracker.sample.evaluate import evaluate_at, render
+
+    _setup_logging()
+    results = []
+    for n in (int(x) for x in days.split(",") if x.strip()):
+        typer.echo(f"evaluating {n} days ...")
+        results.append(evaluate_at(n, keep=keep, runtime=not no_runtime))
+    text = render(results)
+    if out:
+        out.write_text(text + "\n")
+        typer.echo(f"wrote {out}")
+    typer.echo(text)
+
+
+@app.command()
 def experiment(hypothesis_id: int, start: str = typer.Option(None), days: int = 14,
                seed: int = typer.Option(None)) -> None:
     """Start a randomized self-experiment for a hypothesis."""
@@ -182,6 +204,21 @@ def status(limit: int = 15) -> None:
         err = (r["error"] or "").splitlines()[0][:80] if r["error"] else ""
         typer.echo(f"{r['started_at']:%Y-%m-%d %H:%M} {r['job']:8} {r['step'] or '':16} "
                    f"{r['status'] or 'running':7} rows={r['rows_written'] or 0} {err}")
+
+
+@app.command()
+def coverage(days: int = typer.Option(None, help="Only check the last N days (default: since the first watch data)")) -> None:
+    """Check that every day has sleep, HRV, and resting HR, and which Garmin fields are stored."""
+    from healthtracker.ingest.coverage import daily_coverage, field_presence, report
+    from healthtracker.pipeline.jobs import local_today
+
+    last = local_today() - timedelta(days=1)  # today's night may not have synced yet
+    since = last - timedelta(days=days - 1) if days else None
+    with connect() as conn:
+        cov = daily_coverage(conn, last, since)
+        typer.echo(report(cov, field_presence(conn, since)))
+    if not cov.complete:
+        raise typer.Exit(1)
 
 
 @proposals_app.command("list")
@@ -242,6 +279,25 @@ def rules_list() -> None:
         typer.echo(f"{r['rule_id']:26} {r['status']:8} {perf}")
 
 
+@app.command()
+def components() -> None:
+    """Shadow parts and when the brief switches each on, against my season; due = ready for a look."""
+    from healthtracker.components import schedule
+    from healthtracker.pipeline.jobs import local_today
+
+    with connect() as conn:
+        rows = schedule(conn, local_today())
+    for r in rows:
+        when = r["planned_on"].strftime("%b %d %Y") if r["planned_on"] else "on evidence"
+        flag = "DUE" if r["due"] else ("" if r["status"] != "shadow" else
+                                       f"needs {r['needs_days']} days" if not r["gate_met"] else "")
+        typer.echo(f"{r['code']:24} {r['status']:7} {when:12} {flag:16} {r['note']}")
+        if r["evidence"] and r["status"] == "shadow":
+            typer.echo(f"{'':24} shadow log: {r['evidence']}")
+    if any(r["due"] for r in rows):
+        typer.echo("\nDue: look at the shadow log (Coach > history), then `healthtracker rules set <CODE> active`.")
+
+
 @rules_app.command("set")
 def rules_set(rule_id: str, status_: str = typer.Argument(..., metavar="STATUS", help="shadow|active|retired")) -> None:
     from healthtracker.stats.promotion import set_status
@@ -251,6 +307,47 @@ def rules_set(rule_id: str, status_: str = typer.Argument(..., metavar="STATUS",
             raise typer.BadParameter(f"unknown rule {rule_id}")
         set_status(conn, rule_id, status_)
     typer.echo(f"{rule_id} -> {status_}")
+
+
+@device_app.command("add")
+def device_add(name: str, kind: str = typer.Option(..., "--kind", help="phone, desktop, or laptop")) -> None:
+    """Register a device and print its token once. Put it in the app or the collector installer."""
+    from healthtracker.screen.devices import add_device
+
+    with connect() as conn:
+        try:
+            dev_id, token = add_device(conn, name, kind)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"device {dev_id} ({kind}) added. Its token, shown only this once:\n\n  {token}\n")
+    typer.echo("Paste it into the app (Settings > This device) or give it to collectors/desktop/install.sh.")
+
+
+@device_app.command("list")
+def device_list() -> None:
+    from healthtracker.screen.devices import list_devices
+
+    with connect() as conn:
+        rows = list_devices(conn)
+    if not rows:
+        typer.echo("No devices yet: healthtracker device add <name> --kind phone|desktop|laptop")
+    for r in rows:
+        seen = f"{r['last_seen']:%Y-%m-%d %H:%M}" if r["last_seen"] else "never"
+        typer.echo(f"{r['id']:3} {r['name']:20} {r['kind']:8} last seen {seen:16} seq {r['last_seq']:>8} "
+                   f"{r['app_version'] or ''}{'' if r['active'] else '  (inactive)'}")
+
+
+@device_app.command("rotate")
+def device_rotate(name: str) -> None:
+    """Issue a new token (the old one stops working at once)."""
+    from healthtracker.screen.devices import rotate_token
+
+    with connect() as conn:
+        try:
+            token = rotate_token(conn, name)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"new token for {name}, shown only this once:\n\n  {token}\n")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, type Profile, type Target } from "../api";
+import { api, PHASE_LABEL, type Profile, type SeasonData, type Target, type ZonesData } from "../api";
 import { Chips, Icon, Stepper, useProfile, useRun } from "../components/ui";
+import { DeviceCard } from "../components/DeviceCard";
+import { MedicationSettings } from "./Medication";
 import { dashboardUrl } from "./More";
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
@@ -21,7 +23,20 @@ export default function Settings() {
     qc.invalidateQueries();
   }, "Profile saved");
 
-  if (!p) return <div className="empty">Loading…</div>;
+  if (!p) {
+    // A fresh phone can't load the profile until it is connected, so the connection card comes first.
+    return (
+      <div className="stack">
+        <header className="topbar">
+          <button className="btn ghost icon-btn" onClick={() => navigate(-1)} aria-label="Back"><Icon name="back" /></button>
+          <h1>Settings</h1>
+          <span style={{ width: 40 }} />
+        </header>
+        <DeviceCard />
+        <div className="empty">Loading…</div>
+      </div>
+    );
+  }
   const prefs = p.training_prefs;
   const setPrefs = (patch: Partial<Profile["training_prefs"]>) => setP({ ...p, training_prefs: { ...prefs, ...patch } });
   const heightIn = p.height_cm ? Math.round(p.height_cm / 2.54) : null;
@@ -62,15 +77,35 @@ export default function Settings() {
 
       <section className="card stack">
         <h3>Training plan</h3>
-        <label className="row small"><input type="checkbox" checked={prefs.generate_plan} onChange={(e) => setPrefs({ generate_plan: e.target.checked })} /> Auto-plan each week around my games</label>
-        <div className="grid2">
-          <label className="field">Runs / week<Stepper value={prefs.runs_per_week} onChange={(v) => setPrefs({ runs_per_week: v })} min={0} max={7} label="runs per week" /></label>
-          <label className="field">Lifts / week<Stepper value={prefs.lifts_per_week} onChange={(v) => setPrefs({ lifts_per_week: v })} min={0} max={5} label="lifts per week" /></label>
-          <label className="field">Rest days (min)<Stepper value={prefs.min_rest_days} onChange={(v) => setPrefs({ min_rest_days: v })} min={0} max={3} label="rest days" /></label>
+        <label className="row small"><input type="checkbox" checked={prefs.generate_plan} onChange={(e) => setPrefs({ generate_plan: e.target.checked })} /> Auto-plan each week from the season phase</label>
+        <div className="field">Main training days
+          <div className="row wrap" role="group" aria-label="Main training days">
+            {DAYS.map((d) => {
+              const on = (prefs.main_days ?? []).includes(d);
+              return (
+                <button key={d} type="button" aria-pressed={on} className={`chip${on ? " on" : ""}`}
+                        onClick={() => setPrefs({ main_days: on ? prefs.main_days.filter((x) => x !== d) : DAYS.filter((x) => x === d || prefs.main_days.includes(x)) })}>
+                  {d}
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <label className="field">Long run day<Chips options={DAYS} value={prefs.long_run_day as (typeof DAYS)[number]} onChange={(d) => setPrefs({ long_run_day: d })} /></label>
+        <div className="grid2">
+          <label className="field">Minutes a main day<Stepper value={prefs.day_minutes} onChange={(v) => setPrefs({ day_minutes: v })} step={15} min={30} max={240} label="minutes per main day" /></label>
+          <label className="field">Minutes on other days<Stepper value={prefs.bonus_minutes} onChange={(v) => setPrefs({ bonus_minutes: v })} step={5} min={10} max={90} label="minutes on other days" /></label>
+        </div>
+        <label className="row small"><input type="checkbox" checked={prefs.bonus_days} onChange={(e) => setPrefs({ bonus_days: e.target.checked })} /> Suggest optional short sessions on the other days (travel days)</label>
+        <p className="tiny muted" style={{ margin: 0 }}>The plan's core sessions all fit on the main days; the others are bonus slots for short, equipment-light sessions.</p>
       </section>
       <button className="btn primary" onClick={saveProfile}>Save profile</button>
+
+      <ZonesCard />
+
+      <SeasonCard />
+
+      <DeviceCard />
+      <MedicationSettings />
 
       <Targets />
 
@@ -130,6 +165,97 @@ function Targets() {
         Load micronutrient defaults (NIH reference intakes)
       </button>
       <p className="tiny muted" style={{ margin: 0 }}>Defaults use your sex and age from the profile. Worth a check with a dietitian if you want sport-specific targets.</p>
+    </section>
+  );
+}
+
+const SOURCE: Record<string, string> = {
+  self_report: "self-reported", field_test: "field test", observed: "seen in a recorded session", manual: "entered by hand",
+};
+
+/** Max HR and the zones built from it (D3). Provisional until the field test confirms it. */
+function ZonesCard() {
+  const run = useRun();
+  const qc = useQueryClient();
+  const { data } = useQuery({ queryKey: ["zones"], queryFn: () => api.get<ZonesData>("/zones") });
+  const [maxHr, setMaxHr] = useState("");
+  const z = data?.current;
+  return (
+    <section className="card stack">
+      <div className="spread">
+        <h3>Heart-rate zones</h3>
+        {z && <span className={`badge tint ${z.confirmed ? "hue-hrv" : "hue-load"}`}>{z.confirmed ? "confirmed" : "provisional"}</span>}
+      </div>
+      {z ? (
+        <>
+          <div className="small">
+            Max HR <b className="num">{z.max_hr} bpm</b> <span className="muted">({SOURCE[z.source] ?? z.source}, {z.valid_from})</span>
+          </div>
+          <div className="list">
+            {z.five.map((r) => (
+              <div key={r.zone} className="list-row small num">
+                <span style={{ width: 64 }}>Zone {r.zone}</span>
+                <span className="grow muted">{r.pct_max[0]}–{r.pct_max[1]}% max</span>
+                <span>{r.bpm[0]}–{r.bpm[1]}</span>
+                {r.hrr_bpm && <span className="tiny muted" style={{ width: 84, textAlign: "right" }}>HRR {r.hrr_bpm[0]}–{r.hrr_bpm[1]}</span>}
+              </div>
+            ))}
+          </div>
+          <p className="tiny muted" style={{ margin: 0 }}>
+            Easy under {z.three[1].bpm[0]} bpm, hard from {z.three[2].bpm[0]} bpm. 4 × 4 intervals target {z.vo2_target_bpm[0]}–{z.vo2_target_bpm[1]} bpm.
+            HRR uses your resting HR{z.resting_hr ? ` (${z.resting_hr} bpm)` : ""}.
+          </p>
+        </>
+      ) : <p className="small muted" style={{ margin: 0 }}>No max HR yet. Enter what you know; the field test will confirm it.</p>}
+      {!z?.confirmed && (
+        <p className="tiny muted" style={{ margin: 0 }}>
+          A max HR you type in stays provisional until the max HR test (Train → Performance tests) confirms it. Wrist sensors
+          can lock onto running cadence, so a chest strap gives the cleanest test. Every past session is recomputed when it changes.
+        </p>
+      )}
+      <div className="row">
+        <input className="grow" inputMode="numeric" placeholder="Max HR (bpm)" value={maxHr} onChange={(e) => setMaxHr(e.target.value)} />
+        <button className="btn" disabled={!(parseInt(maxHr) >= 120 && parseInt(maxHr) <= 240)} onClick={() => run(async () => {
+          await api.post("/zones", { max_hr: parseInt(maxHr), source: "self_report" });
+          setMaxHr("");
+          qc.invalidateQueries({ queryKey: ["zones"] });
+        }, "Max HR saved (provisional)")}>Set</button>
+      </div>
+    </section>
+  );
+}
+
+/** F1: the season's phases, all following from the first game unless set by hand. */
+function SeasonCard() {
+  const run = useRun();
+  const qc = useQueryClient();
+  const { data } = useQuery({ queryKey: ["season"], queryFn: () => api.get<SeasonData>("/season") });
+  const [first, setFirst] = useState("");
+  const [last, setLast] = useState("");
+  useEffect(() => {
+    if (data) { setFirst(data.season.first_game); setLast(data.season.season_end ?? ""); }
+  }, [data]);
+  if (!data) return null;
+  const changed = first !== data.season.first_game || last !== (data.season.season_end ?? "");
+  return (
+    <section className="card stack">
+      <div className="spread"><h3>Season</h3><span className="badge tint hue-signal">{PHASE_LABEL[data.current]}</span></div>
+      <div className="grid2">
+        <label className="field">First game<input type="date" value={first} onChange={(e) => setFirst(e.target.value)} /></label>
+        <label className="field">Last game (optional)<input type="date" value={last} onChange={(e) => setLast(e.target.value)} /></label>
+      </div>
+      <button className="btn" disabled={!changed || !first} onClick={() => run(async () => {
+        await api.put("/season", { first_game: first, season_end: last || null });
+        ["season", "planned", "today"].forEach((k) => qc.invalidateQueries({ queryKey: [k] }));
+      }, "Season saved; the phases follow from it")}>Save season</button>
+      <div className="list">
+        {data.phases.map((ph) => (
+          <div key={ph.phase} className="list-row small">
+            <span className="grow"><b>{PHASE_LABEL[ph.phase]}</b><span className="tiny muted" style={{ display: "block" }}>{ph.focus}</span></span>
+            <span className="tiny muted num" style={{ textAlign: "right" }}>{ph.start_date.slice(5)} – {ph.end_date ? ph.end_date.slice(5) : "…"}</span>
+          </div>
+        ))}
+      </div>
     </section>
   );
 }
